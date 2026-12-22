@@ -3,7 +3,7 @@
 Division of labour
   * The platform writes everything that carries trust: the module docstring, the imports of os/gradio/torch, the constants
     (MODEL_ID, REVISION, TRUST_REMOTE_CODE, USE_SAFETENSORS, ...), all taken from the validated Analysis, and the launch block.
-  * OpenCode (``opencode/glm-5.3-flash-free``, with the project's REA MCP server connected) writes exactly two sections:
+  * OpenCode (``opencode/deepseek-v4.1-flash-free``, with the project's REA MCP server connected) writes exactly two sections:
     (1) the model setup/loading code and (2) the Gradio UI and inference code.
   * There is NO fallback to fixed templates. If OpenCode fails, or its output is rejected, ``GenerationError`` is raised.
   * Nothing generated is executed here. The assembled file is checked statically (``ast``) by ``validate.validate_app_code``.

@@ -91,11 +91,15 @@ class Base(unittest.TestCase):
 class TestDefaults(unittest.TestCase):
     def test_required_executable_and_model(self):
         self.assertEqual(oc.DEFAULT_OPENCODE_EXE,
-                         r"C:\Users\Palak\AppData\Roaming\npm\node_modules\opencode-ai\bin\opencode.exe")
-        self.assertEqual(oc.DEFAULT_MODEL, "opencode/glm-5.3-flash-free")
+                         oc._default_opencode_exe(os.environ))
+        self.assertEqual(oc.DEFAULT_MODEL, "opencode/deepseek-v4.1-flash-free")
 
     def test_resolve_executable(self):
-        self.assertEqual(oc.resolve_executable({}), oc.DEFAULT_OPENCODE_EXE)
+        self.assertEqual(oc.resolve_executable({}), oc._default_opencode_exe({}))
+        self.assertEqual(
+            oc.resolve_executable({"APPDATA": r"C:\Users\another-user\AppData\Roaming"}),
+            r"C:\Users\another-user\AppData\Roaming\npm\node_modules\opencode-ai\bin\opencode.exe",
+        )
         self.assertEqual(oc.resolve_executable({"OPENCODE_COMMAND": ' "D:\\x\\opencode.exe" '}), "D:\\x\\opencode.exe")
 
     def test_no_time_limit_setting_exists_in_the_module(self):
@@ -123,7 +127,7 @@ class TestCommand(Base):
     def test_exact_argv(self):
         a = self.adapter()
         self.assertEqual(a.build_command(Path("REQ")),
-                         [str(self.exe), "run", oc.PROMPT_MESSAGE, "--format", "json", "--model", "opencode/glm-5.3-flash-free",
+                         [str(self.exe), "run", oc.PROMPT_MESSAGE, "--format", "json", "--model", "opencode/deepseek-v4.1-flash-free",
                           "--file", "REQ"])
 
     def test_untrusted_request_text_never_reaches_argv(self):
@@ -328,6 +332,7 @@ class TestPermissionsAndRea(Base):
         cfg = json.loads((Path(oc.PROJECT_ROOT) / "opencode.json").read_text(encoding="utf-8-sig"))
         self.assertEqual(cfg["mcp"]["rea"]["type"], "local")
         self.assertTrue(cfg["mcp"]["rea"]["enabled"])
+        self.assertEqual(cfg["mcp"]["rea"]["command"], ["cmd.exe", "/c", "rea.cmd", "--mcp"])
 
 
 class TestProcessRunner(unittest.TestCase):

@@ -46,8 +46,14 @@ from .security import SecurityError, contains_secret, ensure_within, redact_secr
 
 log = logging.getLogger("m2g.opencode")
 
-DEFAULT_OPENCODE_EXE = r"C:\Users\Palak\AppData\Roaming\npm\node_modules\opencode-ai\bin\opencode.exe"
-DEFAULT_MODEL = "opencode/glm-5.3-flash-free"
+def _default_opencode_exe(environ: Mapping[str, str]) -> str:
+    appdata = environ.get("APPDATA")
+    roaming = Path(appdata) if appdata else Path.home() / "AppData" / "Roaming"
+    return str(roaming / "npm" / "node_modules" / "opencode-ai" / "bin" / "opencode.exe")
+
+
+DEFAULT_OPENCODE_EXE = _default_opencode_exe(os.environ)
+DEFAULT_MODEL = "opencode/deepseek-v4.1-flash-free"
 MAX_REQUEST_CHARS = 200_000
 MAX_CAPTURE_CHARS = 4_000_000
 SCRATCH_SUBDIR = (".m2g", "opencode")  # inside the project; ``.m2g/`` is already git-ignored
@@ -78,7 +84,7 @@ def resolve_executable(environ: Optional[Mapping[str, str]] = None) -> str:
     on Windows is usually an ``opencode.cmd`` shim, which this adapter refuses."""
     env = os.environ if environ is None else environ
     override = (env.get("OPENCODE_COMMAND") or "").strip().strip('"')
-    return override or DEFAULT_OPENCODE_EXE
+    return override or _default_opencode_exe(env)
 
 
 # --------------------------------------------------------------------------- output parsing

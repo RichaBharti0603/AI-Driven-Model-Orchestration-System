@@ -14,14 +14,24 @@ If a model is unsupported, you get the analysis and a plain-language reason, and
 
 Requires Python 3.10+ from python.org (tick "Add python.exe to PATH").
 
-```
-cd "D:\Model To Gradio"
-setup_windows.bat        :: creates .venv and installs gradio + test tools
-run_platform.bat         :: opens the platform at http://127.0.0.1:7860
+```powershell
+cd "C:\path\to\Model-To-Gradio"
+.\setup_windows.bat
+.\run_frontend.bat        # current frontend at http://127.0.0.1:8765
 ```
 
-Then paste a URL, e.g. `https://huggingface.co/distilbert/distilbert-base-uncased-finetuned-sst-2-english`,
-and click **Analyze and generate**. Output lands in `D:\Model To Gradio\output\<owner>__<model>\`.
+Open **Model Analyzer**, paste a URL such as
+`https://huggingface.co/distilbert/distilbert-base-uncased-finetuned-sst-2-english`, and click **Analyze**.
+The output lands in `output\<owner>__<model>\`.
+
+App generation also requires the OpenCode CLI and an authenticated model provider:
+
+```powershell
+npm install --global opencode-ai
+opencode auth login
+```
+
+`run_platform.bat` starts the older Gradio UI at `http://127.0.0.1:7860`.
 
 Command line instead of the UI:
 
@@ -30,7 +40,7 @@ Command line instead of the UI:
 ```
 Exit code 0 = app and notebook generated, 2 = analysed but unsupported, 1 = error.
 
-Run the tests: `run_tests.bat` (uses `unittest`; no network needed).
+Run the full offline test suite: `.\.venv\Scripts\python.exe -m pytest` (uses fake network services; no model downloads).
 
 ## Where models actually run
 
@@ -106,7 +116,8 @@ m2g/gradio_gen.py  per-task Gradio app templates
 m2g/colab_gen.py   Colab notebook generator
 m2g/validate.py    static validation of generated apps and notebooks
 m2g/pipeline.py    URL -> files orchestration
-m2g/web.py, cli.py platform UI and command line
+m2g/web_api.py, frontend/ current platform UI and API
+m2g/web.py, cli.py legacy Gradio UI and command line
 tests/             offline tests using a fake Hugging Face/GitHub transport (tests/fakehub.py)
 ```
 `model_to_gradio/` is an abandoned early scaffold and is unused; it can be deleted.
@@ -114,5 +125,7 @@ tests/             offline tests using a fake Hugging Face/GitHub transport (tes
 ## Verification status
 
 Offline unit and end-to-end tests (fake network) cover inspection, analysis, generation, validation, notebook generation and
-the pipeline. **Real model inference, the Gradio UI under a real Gradio install, live Hugging Face/GitHub access, and a real
-Colab run have not been verified by the automated tests.** Try one small model end to end after setup (see `docs/FIRST_RUN.md`).
+the pipeline. On this Windows setup, the current frontend/API responded locally and a live DistilBERT analysis generated and
+saved the app, requirements, loader and notebook. The generated app then ran locally and returned a POSITIVE result for a
+positive test sentence. **A real Colab run and the optional REA integration remain unverified.** See `RUN_GUIDE.md` for setup
+and current test status.

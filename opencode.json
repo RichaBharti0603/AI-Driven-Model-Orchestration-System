@@ -3,12 +3,7 @@
   "mcp": {
     "rea": {
       "type": "local",
-      "command": [
-        "cmd.exe",
-        "/c",
-        "C:\\Users\\Palak\\AppData\\Roaming\\npm\\rea.cmd",
-        "--mcp"
-      ],
+      "command": ["cmd.exe", "/c", "rea.cmd", "--mcp"],
       "enabled": true
     }
   }

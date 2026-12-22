@@ -1066,7 +1066,7 @@ def run_server(host: str = "127.0.0.1", port: int = 8765) -> None:
 
     server = WebApiServer(host, port)
     server.start()
-    print(f"\n  ✓  Model-to-Gradio is running at  http://{host}:{port}")
+    print(f"\n  [OK] Model-to-Gradio is running at  http://{host}:{port}")
     print(f"     Open this URL in your browser to access the platform.\n", flush=True)
     server.block()
 

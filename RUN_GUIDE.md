@@ -1,14 +1,15 @@
 # RUN_GUIDE - Model to Gradio on Windows 11 (PowerShell)
 
-Every command below was checked against the real project files (`requirements*.txt`, the `.bat` scripts, `m2g/web.py`,
-`m2g/cli.py`, `.env.example`). Commands work in **Windows PowerShell 5.1** (the Windows 11 default) and PowerShell 7.
+Every command below was checked against the real project files (`requirements*.txt`, the `.bat` scripts, `m2g/web_api.py`,
+`m2g/opencode_cli.py`, `m2g/cli.py`, `.env.example`). Commands work in **Windows PowerShell 5.1** (the Windows 11 default) and PowerShell 7.
 
 ## What has and has not been verified
 
 | Status | What |
 |---|---|
-| **Verified** (Linux sandbox, Python 3.12, simulated Hugging Face/GitHub network) | The 110 automated tests pass; generated apps and notebooks pass the static safety checks; the notebook's environment-check cell runs. |
-| **Not verified** | Anything on your Windows machine; the `.bat` scripts; `pip install`; Gradio actually starting and the page rendering; live Hugging Face/GitHub access; real model inference (local or Colab); opening the notebook in Colab. |
+| **Verified on this Windows machine (2026-12-22)** | Python 3.12.6; platform `.venv`; OpenCode CLI 1.19.6; current frontend/API on `127.0.0.1:8765`; generated DistilBERT app ran locally and returned POSITIVE for a positive test sentence. |
+| **Test result** | Latest full pytest run: 1,445 passed, 1 skipped, 1 failed (`test_useful_evidence_can_continue_past_twelve_rounds`); focused OpenCode/REA path tests pass. |
+| **Not verified** | Real Colab run; optional REA integration (REA CLI is not installed for this Windows user). |
 
 If a step behaves differently from this guide, the guide is wrong, not you. Copy the exact message and report it.
 
@@ -65,54 +66,53 @@ needs only Gradio; it does **not** install torch or transformers. **[untested]**
 ## 4. Run the automated tests
 
 ```powershell
-$env:PYTHONPATH = "$PWD;$PWD\tests"
-python -m unittest discover -s tests -p "test_*.py"
+.\.venv\Scripts\python.exe -m pytest
 ```
-(Same as `.\run_tests.bat`.) Expected ending: `Ran 110 tests in ...s` then `OK`. A few lines of ordinary output in the middle
-(for example a line starting `### Failed at stage parse`) are normal: they come from tests that deliberately feed bad URLs.
-**[sandbox-verified; Windows run untested]** The tests use a fake network and download nothing. Use `unittest`; `pytest`
-is installed and `pytest.ini` exists, but it has not been run.
+The tests use fake services and download no model weights. On this machine the latest run had 1,445 passes, 1 skip and one
+failure in the adaptive-REA long-chain test. `run_tests.bat` is a legacy `unittest` runner and does not collect the full pytest suite.
 
-## 5. Start the platform and open the frontend
+## 5. Start the current frontend and open it
 
 ```powershell
-$env:PYTHONPATH = "$PWD"
-python -m m2g.web
+.\run_frontend.bat
 ```
-(Same as `.\run_platform.bat`.) The window stays busy while the server runs: leave it open.
-The platform listens only on this computer at:
+The window stays busy while the server runs: leave it open. The current frontend listens only on this computer at:
 
-**http://127.0.0.1:7860**
+**http://127.0.0.1:8765**
 
-It does **not** open the browser by itself. Either paste the URL into your browser, or, from a **second** PowerShell window:
+Open that URL in your browser. The server does not open a browser automatically.
+
+To start it manually:
 ```powershell
-Start-Process "http://127.0.0.1:7860"
+$env:M2G_API_HOST = "127.0.0.1"
+$env:M2G_API_PORT = "8765"
+.\.venv\Scripts\python.exe -m m2g.web_api
 ```
-Gradio prints a `Running on local URL` line when it is ready. **[untested]**
 
-Different port (see port conflicts in section 9):
+The older Gradio interface is separate and optional:
 ```powershell
-$env:M2G_PORT = "7861"
-python -m m2g.web
+.\run_platform.bat
 ```
-then open `http://127.0.0.1:7861`.
+It listens at `http://127.0.0.1:7860`.
 
-## 6. Generate a Gradio app
+## 6. Analyze a model and generate its app
 
-On the page:
-1. Paste the URL into the **Repository URL** box. Accepted forms: `https://huggingface.co/<owner>/<model>` or
-   `https://github.com/<owner>/<repo>`. Three clickable examples sit below the button.
-2. Click **Analyze and generate** (or press Enter in the box).
-3. Read the summary under the button: status, detected task with the evidence used, inputs/outputs, hardware estimate, warnings.
-4. Tabs: **app.py** (the generated code), **requirements.txt**, **Downloads** (all generated files).
+In the current frontend, choose **Model Analyzer**, paste a Hugging Face or GitHub repository URL, then click **Analyze**.
+The progress display covers inspection, analysis, generation and output writing. Generated files appear under **Generated Apps**.
+The sample DistilBERT URL below is a small text-classification model:
 
 Outcomes:
 - `supported` / `supported_with_warnings`: app, requirements, notebook and analysis are written.
 - `unsupported` or `partial` (every GitHub repo is `partial`): only `analysis.json` is written, and the summary says
   **Why it cannot be generated**. See section 9.
 
-Try first: `https://huggingface.co/distilbert/distilbert-base-uncased-finetuned-sst-2-english` (small, text classification).
-The platform reads only metadata; it downloads no weights and runs no repository code.
+The platform reads only metadata; it downloads no weights and runs no repository code. App generation requires OpenCode to be
+installed and authenticated with a model provider:
+
+```powershell
+npm install --global opencode-ai
+opencode auth login
+```
 
 Prefer no browser? `python -m m2g.cli https://huggingface.co/distilbert/distilbert-base-uncased-finetuned-sst-2-english`
 prints the same summary (exit code 0 = generated, 2 = unsupported, 1 = error). **[untested live]**
@@ -137,17 +137,16 @@ explorer "D:\Model To Gradio\output"
 **Run the generated app locally** (sensible only for small, CPU-friendly models; the summary says when that applies, otherwise
 use Colab). Use a separate environment, because torch is large:
 ```powershell
-deactivate
 cd "D:\Model To Gradio\output\distilbert__distilbert-base-uncased-finetuned-sst-2-english"
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install -r requirements.txt
-python app.py
+$venv = Join-Path $env:LOCALAPPDATA "Model-To-Gradio\venvs\distilbert-sst2"
+py -3.12 -m venv $venv
+& "$venv\Scripts\python.exe" -m pip install -r .\requirements.txt
+& "$venv\Scripts\python.exe" .\app.py
 ```
-Open the URL Gradio prints. If the platform is still running it already uses port 7860; Gradio normally picks the next free
-port and prints it, or stop the platform first. **[untested]** The model downloads on your **first click**, not at startup, so
-the first prediction is slow. Test: type a sentence and submit; you should see class scores. For a gated model set the token
-in this window first (the generated app reads only the environment, not `.env`):
+Open the URL Gradio prints. The current platform uses port 8765; the older Gradio UI uses port 7860, which the generated app
+will avoid if occupied. The separate environment keeps large packages outside a OneDrive-synced project folder. The model
+downloads on the **first prediction**; the tested positive sentence returned POSITIVE. For a gated model set the token in this
+window first (the generated app reads only the environment, not `.env`):
 ```powershell
 $env:HF_TOKEN = "hf_your_token_here"
 ```
@@ -178,7 +177,7 @@ After the install cell, if pip reports conflicts or imports fail: **Runtime > Re
 | `No module named 'm2g'` | You are not in `D:\Model To Gradio`. `cd` there; set `$env:PYTHONPATH = "$PWD"`. |
 | `No module named 'fakehub'` (tests) | Use the step 4 commands, including the `tests` entry in PYTHONPATH. |
 | `pip` fails: timeout, SSL, "could not find a version" | Network, VPN or firewall problem. Retry on another network, or `python -m pip install -r requirements-dev.txt --retries 2`. |
-| Server fails to start, mentions no empty port / address in use | Port 7860 is taken (maybe an earlier run). The platform prefers 7860 but automatically moves to the next free port, and prints the URL it actually uses. To reuse 7860, find the old process: `Get-NetTCPConnection -LocalPort 7860 -State Listen \| Select-Object OwningProcess` then `Get-Process -Id <number>`; stop it with `Stop-Process -Id <number>`, or pick another starting point with `$env:M2G_PORT = "7861"`. |
+| Current frontend fails to start / port in use | The current API frontend uses port 8765. Find the owning process with `Get-NetTCPConnection -LocalPort 8765 -State Listen \| Select-Object OwningProcess`; stop only that PID if appropriate, or set `$env:M2G_API_PORT = "8766"` before starting `m2g.web_api`. The older Gradio UI uses port 7860. |
 | Colab run: "Gradio did not create a public share link" | The app started but the gradio.live tunnel could not log in (tunnel service down or egress blocked). The tool now retries the tunnel 3 times (5 s apart) and reports the real reason, e.g. `login to server failed: ... connection refused`. Nothing is left running; click Launch again. |
 | `Failed at stage inspect` with a network message | No route to huggingface.co / github.com (DNS, firewall, VPN). The platform connects **directly** and has no proxy support, so a proxy-only network will fail. Fix connectivity and click again. |
 | GitHub `403` | Unauthenticated rate limit. Put `GITHUB_TOKEN=...` in `.env`, restart the platform. |
@@ -193,8 +192,8 @@ After the install cell, if pip reports conflicts or imports fail: **Runtime > Re
 
 ## 10. Stop the server, come back later
 
-Stop: click the PowerShell window running the server and press **Ctrl+C**. If you closed that window but port 7860 is still
-busy, use the `Get-NetTCPConnection` and `Stop-Process` commands from section 9.
+Stop: click the PowerShell window running the current frontend and press **Ctrl+C**. If you closed that window but port 8765 is
+still busy, use the `Get-NetTCPConnection` and `Stop-Process` commands from section 9.
 
 Leave the environment: `deactivate`
 
@@ -202,10 +201,9 @@ Later (new PowerShell window):
 ```powershell
 cd "D:\Model To Gradio"
 .\.venv\Scripts\Activate.ps1
-$env:PYTHONPATH = "$PWD"
-python -m m2g.web
+.\run_frontend.bat
 ```
-or simply `.\run_platform.bat`, which needs no activation. `$env:` settings last only for that window; put permanent
+Use `.\run_platform.bat` only for the older Gradio interface. `$env:` settings last only for that window; put permanent
 settings in `.env`. Edits to `.env` apply when the platform is restarted.
 
 ---

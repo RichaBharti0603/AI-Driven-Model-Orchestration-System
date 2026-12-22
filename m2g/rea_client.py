@@ -100,7 +100,13 @@ from .security import (
 
 log = logging.getLogger("m2g.rea")
 
-DEFAULT_REA_COMMAND = r"C:\Users\Palak\AppData\Roaming\npm\rea.cmd"
+def _default_rea_command(environ: Mapping[str, str]) -> str:
+    appdata = environ.get("APPDATA")
+    roaming = Path(appdata) if appdata else Path.home() / "AppData" / "Roaming"
+    return str(roaming / "npm" / "rea.cmd")
+
+
+DEFAULT_REA_COMMAND = _default_rea_command(os.environ)
 PROTOCOL_VERSION = "2025-06-18"
 CLIENT_INFO = {"name": "model-to-gradio", "version": "0.1"}
 
@@ -263,7 +269,7 @@ def build_command(launcher: str) -> List[str]:
 
 def resolve_command(environ: Optional[Mapping[str, str]] = None) -> List[str]:
     env = os.environ if environ is None else environ
-    return build_command((env.get("M2G_REA_COMMAND") or "").strip() or DEFAULT_REA_COMMAND)
+    return build_command((env.get("M2G_REA_COMMAND") or "").strip() or _default_rea_command(env))
 
 
 # --------------------------------------------------------------------------- MCP client

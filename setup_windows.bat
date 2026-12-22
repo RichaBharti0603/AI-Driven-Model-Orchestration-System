@@ -16,4 +16,5 @@ if errorlevel 1 (echo pip upgrade failed - check your internet connection / prox
 if errorlevel 1 (echo Dependency install failed - check your internet connection / proxy. & exit /b 1)
 if not exist ".env" copy ".env.example" ".env" >nul
 echo.
-echo Setup complete. Next: run_tests.bat, then run_platform.bat
+echo Setup complete. Next: .venv\Scripts\python.exe -m pytest, then run_frontend.bat
+echo The older Gradio interface is available with run_platform.bat.

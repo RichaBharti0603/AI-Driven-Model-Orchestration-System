@@ -125,6 +125,11 @@ class Base(unittest.TestCase):
 
 
 class TestClient(Base):
+    def test_default_command_uses_current_users_appdata(self):
+        self.assertEqual(
+            rc.resolve_command({"APPDATA": r"C:\Users\another-user\AppData\Roaming"}),
+            ["cmd.exe", "/c", r"C:\Users\another-user\AppData\Roaming\npm\rea.cmd", "--mcp"],
+        )
     def test_initialize_discovery_pagination_and_allowlist(self):
         with rc.ReaMcpClient(CMD, cwd=self.tmp) as client:
             self.assertEqual((client.server_info["name"], client.server_info["version"]), ("rea", "6.8.0"))
