@@ -37,22 +37,24 @@ filesystem. Secrets are never returned.
 from __future__ import annotations
 
 import contextlib
+import ipaddress
 import json
 import logging
 import mimetypes
 import os
 import re
+import socket
 import threading
 import time
 import traceback
 import uuid
 from dataclasses import asdict, dataclass, field
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 from urllib.parse import parse_qs, urlparse
 
-from .security import redact_secrets
+from .security import SecurityError, parse_source_url, redact_secrets
 
 
 @dataclass(frozen=True)
@@ -116,6 +118,16 @@ def _record_local_onnx(app_dir: Path, selection: ArtifactSelection, source: str)
 from .security import redact_secrets as _redact  # the Colab start branch re-imports redact_secrets locally, which shadows it for that whole handler
 
 log = logging.getLogger("m2g.api")
+MAX_REQUEST_BODY_BYTES = 64 * 1024
+REQUEST_TIMEOUT_SECONDS = 15
+MAX_ACTIVE_JOBS = 2
+MAX_SUBMISSIONS_PER_HOUR = 10
+JOB_RETENTION_SECONDS = 3600
+MAX_RETAINED_JOBS = 500
+
+_SUBMISSIONS: Dict[str, List[float]] = {}
+_submissions_lock = threading.Lock()
+_PATH_IN_ERROR_RE = re.compile(r"(?<![\w:/])(?:[A-Za-z]:\\|/)[^\s\"'<>;,]+")
 
 # ── Project layout ─────────────────────────────────────────────────────────
 _HERE = Path(__file__).resolve().parent
@@ -127,11 +139,11 @@ _FILE_RE = re.compile(r"^[A-Za-z0-9._\-]{1,80}$")
 
 def _safe_slug(s: str) -> Optional[str]:
     s = s.strip().replace("/", "__")
-    return s if _SLUG_RE.match(s) else None
+    return s if _SLUG_RE.match(s) and not s.startswith(".") and s not in {".", ".."} else None
 
 def _safe_file(s: str) -> Optional[str]:
     s = s.strip()
-    return s if _FILE_RE.match(s) else None
+    return s if _FILE_RE.match(s) and not s.startswith(".") and s not in {".", ".."} else None
 
 def _within(base: Path, target: Path) -> bool:
     """True only if target is inside base (no path traversal)."""
@@ -140,6 +152,79 @@ def _within(base: Path, target: Path) -> bool:
         return True
     except ValueError:
         return False
+
+
+def _is_production() -> bool:
+    return (os.environ.get("M2G_ENV") or "").strip().lower() == "production"
+
+
+def _remote_operations_enabled() -> bool:
+    raw = os.environ.get("M2G_ENABLE_REMOTE_OPERATIONS")
+    if raw is None:
+        return not _is_production()
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _is_server_side_operation(path: str) -> bool:
+    return (
+        path.startswith("/api/local/")
+        or path.startswith("/api/colab/")
+        or bool(re.fullmatch(r"/api/apps/[^/]+/artifacts/onnx/local", path))
+    )
+
+
+def _client_key(handler: BaseHTTPRequestHandler) -> str:
+    peer = handler.client_address[0] if handler.client_address else "unknown"
+    if os.environ.get("M2G_TRUST_PROXY_HEADERS", "").strip().lower() in {"1", "true", "yes", "on"}:
+        forwarded = handler.headers.get("X-Forwarded-For", "")
+        if forwarded:
+            candidate = forwarded.rsplit(",", 1)[-1].strip()
+            try:
+                return ipaddress.ip_address(candidate).compressed
+            except ValueError:
+                pass
+    try:
+        return ipaddress.ip_address(peer).compressed
+    except ValueError:
+        return peer[:100]
+
+
+def _allow_submission(client_key: str, now: Optional[float] = None) -> bool:
+    current = time.monotonic() if now is None else now
+    cutoff = current - 3600
+    with _submissions_lock:
+        for key, events in list(_SUBMISSIONS.items()):
+            recent = [event for event in events if event > cutoff]
+            if recent:
+                _SUBMISSIONS[key] = recent
+            else:
+                _SUBMISSIONS.pop(key, None)
+        events = _SUBMISSIONS.setdefault(client_key, [])
+        if len(events) >= MAX_SUBMISSIONS_PER_HOUR:
+            return False
+        events.append(current)
+        if len(_SUBMISSIONS) > 10000:
+            oldest = sorted(_SUBMISSIONS, key=lambda key: _SUBMISSIONS[key][0])
+            for key in oldest[: len(_SUBMISSIONS) - 10000]:
+                _SUBMISSIONS.pop(key, None)
+        return True
+
+
+def _public_message(message: Any) -> str:
+    cleaned = redact_secrets(str(message))
+    if _is_production():
+        cleaned = _PATH_IN_ERROR_RE.sub("[server path]", cleaned)
+    return cleaned[:2000]
+
+
+def _public_value(value: Any) -> Any:
+    if isinstance(value, str):
+        return _public_message(value)
+    if isinstance(value, dict):
+        return {key: _public_value(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_public_value(item) for item in value]
+    return value
 
 # ── Activity log ────────────────────────────────────────────────────────────
 _activity: List[Dict[str, Any]] = []
@@ -177,21 +262,41 @@ class Job:
 _jobs: Dict[str, Job] = {}
 _jobs_lock = threading.Lock()
 
+
+def _prune_jobs_locked(now: float) -> None:
+    terminal = {"done", "failed"}
+    for job_id, job in list(_jobs.items()):
+        if job.status in terminal and now - job.updated_at > JOB_RETENTION_SECONDS:
+            _jobs.pop(job_id, None)
+    if len(_jobs) > MAX_RETAINED_JOBS:
+        finished = sorted(
+            (job for job in _jobs.values() if job.status in terminal),
+            key=lambda job: job.updated_at,
+        )
+        for job in finished[: max(0, len(_jobs) - MAX_RETAINED_JOBS)]:
+            _jobs.pop(job.id, None)
+
+
 def _new_job(type_: str) -> Job:
     j = Job(id=uuid.uuid4().hex, type=type_)
     with _jobs_lock:
+        _prune_jobs_locked(time.time())
         _jobs[j.id] = j
     return j
 
-def _new_or_active_job(type_: str, key: str) -> Any:
+
+def _new_or_active_job(type_: str, key: str) -> tuple[Optional[Job], bool]:
     """(job, created). A pipeline run is expensive (inspection, evidence, REA and an OpenCode generation of up to minutes), so a
     repeated request for the same URL / app while its job is still pending or running joins that job instead of starting a second
     run that would write the same output folder at the same time. Check and creation happen under one lock."""
     with _jobs_lock:
+        _prune_jobs_locked(time.time())
         if key:
             for existing in _jobs.values():
                 if existing.type == type_ and existing.key == key and existing.status in ("pending", "running"):
                     return existing, False
+        if _is_production() and sum(job.status in ("pending", "running") for job in _jobs.values()) >= MAX_ACTIVE_JOBS:
+            return None, False
         j = Job(id=uuid.uuid4().hex, type=type_, key=key)
         _jobs[j.id] = j
         return j, True
@@ -204,8 +309,8 @@ def _update_job(job: Job, **kw: Any) -> None:
 def _job_dict(job: Job) -> Dict[str, Any]:
     return {
         "job_id": job.id, "status": job.status, "stage": job.stage,
-        "result": job.result, "error": job.error, "files": job.files,
-        "pipeline_status": job.pipeline_status,
+        "result": _public_value(job.result), "error": _public_message(job.error) if job.error else None,
+        "files": job.files, "pipeline_status": _public_value(job.pipeline_status),
     }
 
 # ── Per-slug local launchers ────────────────────────────────────────────────
@@ -406,9 +511,9 @@ def _list_apps(settings: Any) -> List[Dict[str, Any]]:
     apps = []
     if not output.is_dir():
         return apps
-    for entry in sorted(output.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True):
-        if not entry.is_dir() or entry.name.startswith('.'):
-            continue
+    entries = [entry for entry in output.iterdir()
+               if not entry.name.startswith(".") and not entry.is_symlink() and entry.is_dir() and _within(output, entry)]
+    for entry in sorted(entries, key=lambda p: p.stat().st_mtime, reverse=True):
         app = _summarize_app(entry)
         if app:
             apps.append(app)
@@ -447,7 +552,7 @@ def _summarize_app(path: Path) -> Optional[Dict[str, Any]]:
 def _get_app_detail(slug: str, settings: Any) -> Optional[Dict[str, Any]]:
     output = _output_dir(settings)
     path = output / slug
-    if not path.is_dir() or not _within(output, path):
+    if path.is_symlink() or not path.is_dir() or not _within(output, path):
         return None
     from .package_store import model_lock
     try:
@@ -503,17 +608,45 @@ def _snapshot_to_dict(snap: Any) -> Dict[str, Any]:
 
 # ── Request handler ─────────────────────────────────────────────────────────
 class ApiHandler(BaseHTTPRequestHandler):
+    def setup(self):
+        super().setup()
+        self.connection.settimeout(REQUEST_TIMEOUT_SECONDS)
+
     def log_message(self, fmt, *args):
         log.debug(fmt, *args)
 
     def _cors_headers(self):
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        origin = self.headers.get("Origin")
+        allowed = {item.strip().rstrip("/") for item in os.environ.get("M2G_CORS_ORIGINS", "").split(",") if item.strip()}
+        if origin and origin in allowed:
+            self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Vary", "Origin")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type")
+
+    def _security_headers(self):
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "strict-origin-when-cross-origin")
+        self.send_header("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+        self.send_header(
+            "Content-Security-Policy",
+            "default-src 'self'; base-uri 'self'; object-src 'none'; frame-ancestors 'none'; "
+            "form-action 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
+            "font-src 'self' https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self'",
+        )
+        self._cors_headers()
 
     def do_OPTIONS(self):
-        self.send_response(200)
-        self._cors_headers()
+        origin = self.headers.get("Origin")
+        allowed = {item.strip().rstrip("/") for item in os.environ.get("M2G_CORS_ORIGINS", "").split(",") if item.strip()}
+        if origin and origin not in allowed:
+            self.send_response(403)
+            self._security_headers()
+            self.end_headers()
+            return
+        self.send_response(204)
+        self._security_headers()
         self.end_headers()
 
     def do_GET(self):
@@ -522,6 +655,12 @@ class ApiHandler(BaseHTTPRequestHandler):
         qs = parse_qs(parsed.query)
 
         try:
+            if _is_server_side_operation(path) and not _remote_operations_enabled():
+                self._json_error(503, "Server-side local and Colab operations are disabled on this public service.")
+                return
+            if path == "/health":
+                self._json_ok({"status": "ok"})
+                return
             # Route to API only when path starts with "/api/" (with trailing slash)
             # or is exactly "/api". This prevents "/api.js" from being treated as an
             # API path — it is a static frontend file.
@@ -530,30 +669,73 @@ class ApiHandler(BaseHTTPRequestHandler):
             else:
                 self._serve_static(path)
         except Exception as exc:
-            log.error("GET %s error: %s", path, exc)
-            self._json_error(500, str(exc))
+            self._unexpected_error("GET", path, exc)
 
     def do_POST(self):
         parsed = urlparse(self.path)
         path = parsed.path.rstrip("/") or "/"
-        body = {}
         try:
-            length = int(self.headers.get("Content-Length", 0))
-            if length > 0:
+            length_text = self.headers.get("Content-Length")
+            if length_text is None:
+                if self.headers.get("Transfer-Encoding"):
+                    self._json_error(411, "Content-Length is required for request bodies.")
+                    return
+                length = 0
+            else:
+                try:
+                    length = int(length_text)
+                except ValueError:
+                    self._json_error(400, "Content-Length must be an integer.")
+                    return
+            if length < 0:
+                self._json_error(400, "Content-Length must not be negative.")
+                return
+            if length > MAX_REQUEST_BODY_BYTES:
+                self.close_connection = True
+                self._json_error(413, f"Request body exceeds the {MAX_REQUEST_BODY_BYTES}-byte limit.")
+                return
+            body = {}
+            if length:
+                content_type = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+                if content_type != "application/json":
+                    self._json_error(415, "Content-Type must be application/json.")
+                    return
                 raw = self.rfile.read(length)
-                body = json.loads(raw) if raw else {}
-        except Exception:
-            pass
+                if len(raw) != length:
+                    self._json_error(400, "Request body was incomplete.")
+                    return
+                try:
+                    body = json.loads(raw)
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    self._json_error(400, "Request body must contain valid JSON.")
+                    return
+                if not isinstance(body, dict):
+                    self._json_error(400, "Request body must be a JSON object.")
+                    return
+        except socket.timeout:
+            self.close_connection = True
+            self._json_error(408, "Request body timed out.")
+            return
 
         try:
+            if _is_server_side_operation(path) and not _remote_operations_enabled():
+                self._json_error(503, "Server-side local and Colab operations are disabled on this public service.")
+                return
             # Same guard: only route to API when path starts with "/api/"
             if path == "/api" or path.startswith("/api/"):
                 self._handle_api_post(path, body)
             else:
                 self._json_error(404, "Not found")
         except Exception as exc:
-            log.error("POST %s error: %s", path, exc)
-            self._json_error(500, str(exc))
+            self._unexpected_error("POST", path, exc)
+
+    def _unexpected_error(self, method: str, path: str, exc: Exception) -> None:
+        if _is_production():
+            log.error("%s %s failed (%s)", method, path, type(exc).__name__)
+            self._json_error(500, "Internal server error.")
+        else:
+            log.exception("%s %s failed", method, path)
+            self._json_error(500, _public_message(exc))
 
     # ── Static file serving ──────────────────────────────────────────────
     def _serve_static(self, path: str) -> None:
@@ -596,7 +778,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(content)))
         # Allow browser to cache static assets for the session
         self.send_header("Cache-Control", "no-cache")
-        self._cors_headers()
+        self._security_headers()
         self.end_headers()
         self.wfile.write(content)
 
@@ -796,7 +978,15 @@ class ApiHandler(BaseHTTPRequestHandler):
             url = str(body.get("url", "")).strip()
             if not url:
                 self._json_error(400, "url is required"); return
+            try:
+                parse_source_url(url)
+            except SecurityError as exc:
+                self._json_error(422, str(exc)); return
+            if _is_production() and not _allow_submission(_client_key(self)):
+                self._json_error(429, "Submission limit reached. Try again later."); return
             job, created = _new_or_active_job("analysis", url)
+            if job is None:
+                self._json_error(503, "The service is busy. Try again when another analysis or generation finishes."); return
             if created:  # a repeated request for a URL that is already being analysed joins the running job
                 _update_job(job, status="running", stage="parse")
                 t = threading.Thread(target=_run_analysis_job, args=(job, url, settings), daemon=True, name=f"analysis-{job.id}")
@@ -843,7 +1033,11 @@ class ApiHandler(BaseHTTPRequestHandler):
             slug = _safe_slug(m.group(1))
             if not slug:
                 self._json_error(400, "Invalid slug"); return
+            if _is_production() and not _allow_submission(_client_key(self)):
+                self._json_error(429, "Submission limit reached. Try again later."); return
             job, created = _new_or_active_job("generation", slug)
+            if job is None:
+                self._json_error(503, "The service is busy. Try again when another analysis or generation finishes."); return
             if created:
                 _update_job(job, status="running", stage="loading_analysis")
                 t = threading.Thread(target=_run_generation_job, args=(job, slug, settings, bool(body.get("force"))), daemon=True, name=f"gen-{job.id}")
@@ -982,11 +1176,12 @@ class ApiHandler(BaseHTTPRequestHandler):
 
     # ── Response helpers ─────────────────────────────────────────────────
     def _json_ok(self, data: Any, code: int = 200) -> None:
-        body = json.dumps(data, default=str, ensure_ascii=False).encode("utf-8")
+        body = json.dumps(_public_value(data), default=str, ensure_ascii=False).encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
-        self._cors_headers()
+        self.send_header("Cache-Control", "no-store")
+        self._security_headers()
         self.end_headers()
         self.wfile.write(body)
 
@@ -1027,22 +1222,30 @@ def _snap_colab(snap: Any) -> Dict[str, Any]:
 
 # ── Server ───────────────────────────────────────────────────────────────────
 
+
+class _M2GHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
 class WebApiServer:
     def __init__(self, host: str = "127.0.0.1", port: int = 8765) -> None:
         self.host, self.port = host, port
-        self._server: Optional[HTTPServer] = None
+        self._server: Optional[_M2GHTTPServer] = None
         self._thread: Optional[threading.Thread] = None
 
     def start(self) -> None:
-        self._server = HTTPServer((self.host, self.port), ApiHandler)
-        self._server.allow_reuse_address = True
+        self._server = _M2GHTTPServer((self.host, self.port), ApiHandler)
+        self.port = int(self._server.server_address[1])
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True, name="m2g-api")
         self._thread.start()
         log.info("M2G API server running at http://%s:%d", self.host, self.port)
 
     def stop(self) -> None:
-        if self._server:
+        if self._server and self._thread and self._thread.is_alive():
             self._server.shutdown()
+            self._server.server_close()
+            self._thread.join(timeout=5)
 
     def block(self) -> None:
         """Block until interrupted."""
@@ -1053,6 +1256,20 @@ class WebApiServer:
         signal.signal(signal.SIGTERM, _sig)
         while self._thread and self._thread.is_alive():
             self._thread.join(1.0)
+
+
+def server_config_from_env(environ: Optional[Dict[str, str]] = None) -> tuple[str, int]:
+    env = os.environ if environ is None else environ
+    production = (env.get("M2G_ENV") or "").strip().lower() == "production"
+    host = (env.get("M2G_API_HOST") or "").strip() or ("0.0.0.0" if production else "127.0.0.1")
+    port_text = (env.get("PORT") or env.get("M2G_API_PORT") or "8765").strip()
+    try:
+        port = int(port_text)
+    except ValueError as exc:
+        raise ValueError("PORT/M2G_API_PORT must be an integer.") from exc
+    if not 1 <= port <= 65535:
+        raise ValueError("PORT/M2G_API_PORT must be between 1 and 65535.")
+    return host, port
 
 
 def run_server(host: str = "127.0.0.1", port: int = 8765) -> None:
@@ -1072,6 +1289,5 @@ def run_server(host: str = "127.0.0.1", port: int = 8765) -> None:
 
 
 if __name__ == "__main__":
-    host = os.environ.get("M2G_API_HOST", "127.0.0.1")
-    port = int(os.environ.get("M2G_API_PORT", "8765"))
+    host, port = server_config_from_env()
     run_server(host, port)

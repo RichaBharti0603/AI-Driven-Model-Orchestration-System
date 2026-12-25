@@ -42,19 +42,23 @@ export function setCurrentPage(page) {
 
 let _selectedAnalysis = null;   // Full analysis.json object
 let _selectedSlug = null;       // e.g. "google__flan-t5-small"
+let _selectedPipelineStatus = null; // API job status; not part of analysis.json
 
 export function getSelectedAnalysis() { return _selectedAnalysis; }
 export function getSelectedSlug() { return _selectedSlug; }
+export function getSelectedPipelineStatus() { return _selectedPipelineStatus; }
 
-export function setSelectedAnalysis(slug, analysis) {
+export function setSelectedAnalysis(slug, analysis, pipelineStatus = null) {
   _selectedSlug = slug;
   _selectedAnalysis = analysis;
-  _emit('analysis', { slug, analysis });
+  _selectedPipelineStatus = pipelineStatus;
+  _emit('analysis', { slug, analysis, pipelineStatus });
 }
 
 export function clearSelectedAnalysis() {
   _selectedSlug = null;
   _selectedAnalysis = null;
+  _selectedPipelineStatus = null;
   _emit('analysis', null);
 }
 
@@ -73,19 +77,30 @@ export function setAnalysisJob(job) {
 
 let _apps = null;     // null = not loaded, [] = loaded empty, [...] = loaded
 let _appsLoading = false;
+let _appsError = null;
 
 export function getApps() { return _apps; }
 export function isAppsLoading() { return _appsLoading; }
+export function getAppsError() { return _appsError; }
 
 export function setApps(apps) {
   _apps = apps;
   _appsLoading = false;
+  _appsError = null;
   _emit('apps', apps);
+  _emit('appsError', null);
 }
 
 export function setAppsLoading(loading) {
   _appsLoading = loading;
   _emit('appsLoading', loading);
+}
+
+export function setAppsError(error) {
+  _appsError = error || null;
+  _appsLoading = false;
+  _emit('appsError', _appsError);
+  _emit('appsLoading', false);
 }
 
 // ── Selected generated app ────────────────────────────────────────────────
@@ -135,12 +150,21 @@ export function setColabConnection(conn) {
 // ── Activity log ─────────────────────────────────────────────────────────
 
 let _activity = [];
+let _activityError = null;
 
 export function getActivity() { return _activity; }
+export function getActivityError() { return _activityError; }
 
 export function setActivity(events) {
   _activity = events;
+  _activityError = null;
   _emit('activity', events);
+  _emit('activityError', null);
+}
+
+export function setActivityError(error) {
+  _activityError = error || null;
+  _emit('activityError', _activityError);
 }
 
 export function appendActivity(event) {

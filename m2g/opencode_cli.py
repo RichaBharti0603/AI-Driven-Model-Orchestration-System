@@ -19,19 +19,17 @@ How it stays safe
 OpenCode's ``--format json`` stream is parsed best-effort (one JSON object per line). Its exact schema has not been
 verified against the installed version, so the raw, redacted stdout and stderr are always returned too.
 
-No time limit
-  * A run is never stopped because time has passed: OpenCode keeps generating until its own process exits. There is no default,
-    no maximum and no environment setting that ends a run by elapsed time.
-  * A run still ends when the process exits (its status and error events are reported), when it cannot be started, or when the
-    caller cancels it (an interrupt such as Ctrl+C, or any exception raised in the waiting thread). On cancellation the whole
-    process tree is killed, so no orphaned OpenCode process is left behind, and the temporary request file is removed.
+Execution is bounded by ``M2G_OPENCODE_TIMEOUT_SECONDS`` (default 900, allowed range 30–1800). A timeout or caller
+cancellation kills the process tree and removes the temporary request file.
 """
 from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import re
+import signal
 import shutil
 import subprocess
 import tempfile
@@ -46,7 +44,14 @@ from .security import SecurityError, contains_secret, ensure_within, redact_secr
 
 log = logging.getLogger("m2g.opencode")
 
+DEFAULT_TIMEOUT_SECONDS = 900.0
+MIN_TIMEOUT_SECONDS = 30.0
+MAX_TIMEOUT_SECONDS = 1800.0
+
+
 def _default_opencode_exe(environ: Mapping[str, str]) -> str:
+    if os.name != "nt":
+        return shutil.which("opencode", path=environ.get("PATH")) or "/usr/local/bin/opencode"
     appdata = environ.get("APPDATA")
     roaming = Path(appdata) if appdata else Path.home() / "AppData" / "Roaming"
     return str(roaming / "npm" / "node_modules" / "opencode-ai" / "bin" / "opencode.exe")
@@ -85,6 +90,28 @@ def resolve_executable(environ: Optional[Mapping[str, str]] = None) -> str:
     env = os.environ if environ is None else environ
     override = (env.get("OPENCODE_COMMAND") or "").strip().strip('"')
     return override or _default_opencode_exe(env)
+
+
+def resolve_timeout(environ: Optional[Mapping[str, str]] = None) -> float:
+    env = os.environ if environ is None else environ
+    raw = (env.get("M2G_OPENCODE_TIMEOUT_SECONDS") or "").strip()
+    try:
+        timeout = float(raw) if raw else DEFAULT_TIMEOUT_SECONDS
+    except ValueError as exc:
+        raise ValueError("M2G_OPENCODE_TIMEOUT_SECONDS must be a number.") from exc
+    if not math.isfinite(timeout) or not MIN_TIMEOUT_SECONDS <= timeout <= MAX_TIMEOUT_SECONDS:
+        raise ValueError(
+            f"M2G_OPENCODE_TIMEOUT_SECONDS must be between {MIN_TIMEOUT_SECONDS:g} and {MAX_TIMEOUT_SECONDS:g}."
+        )
+    return timeout
+
+
+def _configured_passthrough_env(environ: Mapping[str, str]) -> Tuple[str, ...]:
+    raw = (environ.get("M2G_OPENCODE_PASSTHROUGH_ENV") or "").strip()
+    names = tuple(dict.fromkeys(name.strip() for name in raw.split(",") if name.strip()))
+    if any(not re.fullmatch(r"[A-Z][A-Z0-9_]*_API_KEY", name) for name in names):
+        raise ValueError("M2G_OPENCODE_PASSTHROUGH_ENV accepts comma-separated *_API_KEY variable names only.")
+    return names
 
 
 # --------------------------------------------------------------------------- output parsing
@@ -169,21 +196,54 @@ def _as_text(value: Any) -> str:
     return value or ""
 
 
-def _run_process(cmd: Sequence[str], *, cwd: str, env: Dict[str, str]) -> "subprocess.CompletedProcess":
+def _terminate_process_tree(proc: Any) -> None:
+    if os.name == "nt":
+        kill_process_tree(proc)
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        return
+    except OSError:
+        proc.kill()
+
+
+def _run_process(cmd: Sequence[str], *, cwd: str, env: Dict[str, str],
+                 timeout: float) -> "subprocess.CompletedProcess":
     """Run ``cmd`` (shell=False) in ``cwd``, capturing stdout and stderr SEPARATELY. stdin is closed immediately so the
-    child can never wait for interactive input. There is no time limit: this waits until the child process exits by itself.
-    If the wait is interrupted (KeyboardInterrupt, SystemExit or any other exception raised while waiting) the whole process
-    tree is killed before the exception propagates, so a cancelled run never leaves an orphaned process behind."""
+    child can never wait for interactive input. Execution is time-bounded.
+    Timeout and cancellation cleanup terminates the full process group before the request file is removed."""
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
     proc = subprocess.Popen(list(cmd), cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                            text=True, encoding="utf-8", errors="replace", env=env, shell=False, creationflags=flags)
+                            text=True, encoding="utf-8", errors="replace", env=env, shell=False, creationflags=flags,
+                            start_new_session=os.name != "nt")
     try:
-        out, err = proc.communicate(input="")
+        out, err = proc.communicate(input="", timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            _terminate_process_tree(proc)
+        except Exception:
+            try:
+                proc.kill()
+            except OSError:
+                log.warning("Could not stop the OpenCode process after its execution timeout.")
+        try:
+            proc.communicate()
+        except Exception:
+            log.warning("Could not collect OpenCode output after its execution timeout.")
+        raise
     except BaseException:
         try:
-            kill_process_tree(proc)
+            _terminate_process_tree(proc)
         except Exception:  # cleanup must never hide the cancellation itself
-            log.warning("Could not stop the OpenCode process tree after an interrupted run.")
+            try:
+                proc.kill()
+            except OSError:
+                log.warning("Could not stop the OpenCode process tree after an interrupted run.")
+        try:
+            proc.communicate()
+        except Exception:
+            log.warning("Could not collect OpenCode output after an interrupted run.")
         raise
     return subprocess.CompletedProcess(list(cmd), proc.returncode, out, err)
 
@@ -237,12 +297,21 @@ class OpenCodeAdapter:
         env = os.environ if environ is None else environ
         self._environ: Mapping[str, str] = env
         self.executable = str(executable) if executable else resolve_executable(env)
-        self.model = (model or DEFAULT_MODEL).strip()
+        self.model = (model or env.get("M2G_OPENCODE_MODEL") or DEFAULT_MODEL).strip()
         self.project_dir = Path(project_dir) if project_dir is not None else Path(PROJECT_ROOT)
         self.runner = runner
-        self.passthrough_env = tuple(passthrough_env)
-        self.permissions = permissions  # None = leave OpenCode's own defaults untouched
         self.problem: Optional[str] = None
+        try:
+            self.passthrough_env = tuple(passthrough_env) or _configured_passthrough_env(env)
+        except ValueError as exc:
+            self.passthrough_env = ()
+            self.problem = str(exc)
+        try:
+            self.timeout_seconds = resolve_timeout(env)
+        except ValueError as exc:
+            self.timeout_seconds = DEFAULT_TIMEOUT_SECONDS
+            self.problem = self.problem or str(exc)
+        self.permissions = permissions  # None = leave OpenCode's own defaults untouched
         if not _MODEL_RE.match(self.model):
             self.problem = f"Invalid OpenCode model id {self.model!r}; expected 'provider/model'."
         elif Path(self.executable).suffix.lower() in _UNSAFE_SUFFIXES:
@@ -282,8 +351,7 @@ class OpenCodeAdapter:
 
     # ---- run
     def run(self, request_text: str) -> OpenCodeResult:
-        """Run one non-interactive OpenCode request. Expected failures are returned in ``result.error`` (never raised).
-        The run has no time limit: it ends when the OpenCode process exits (or the caller cancels it)."""
+        """Run one non-interactive, time-bounded OpenCode request; expected failures are returned in ``result.error``."""
         res = OpenCodeResult()
 
         def fail(kind: str, message: str) -> OpenCodeResult:
@@ -293,8 +361,7 @@ class OpenCodeAdapter:
         if self.problem:
             return fail("misconfigured", self.problem)
         if not Path(self.executable).is_file():
-            return fail("unavailable", f"OpenCode executable not found at {self.executable}. "
-                                       "Set OPENCODE_COMMAND in .env to the full path of opencode.exe.")
+            return fail("unavailable", "OpenCode executable is unavailable. Set OPENCODE_COMMAND to its executable path.")
         try:
             text = self.check_request(request_text)
         except ValueError as exc:
@@ -313,7 +380,10 @@ class OpenCodeAdapter:
             res.command = self.build_command(request_path)
             log.info("OpenCode run starting (model=%s)", self.model)
             try:
-                proc = self.runner(res.command, cwd=str(self.project_dir), env=self._child_env())
+                proc = self.runner(res.command, cwd=str(self.project_dir), env=self._child_env(),
+                                   timeout=self.timeout_seconds)
+            except subprocess.TimeoutExpired:
+                return fail("timeout", f"OpenCode exceeded its {self.timeout_seconds:g}-second execution limit.")
             except FileNotFoundError:
                 return fail("unavailable", f"OpenCode could not be started from {self.executable}.")
             except OSError as exc:

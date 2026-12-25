@@ -5,13 +5,14 @@
 
 import * as API from './api.js';
 import * as State from './state.js';
+import { setGenerationUi } from './generation_ui.mjs';
 
 // ── Page titles ───────────────────────────────────────────────────────────
 const PAGE_TITLES = {
-  dashboard:  'Dashboard',
+  dashboard:  'Overview',
   analyzer:   'Model Analyzer',
-  insights:   'Model Insights',
-  generator:  'App Generator',
+  insights:   'Analysis Reports',
+  generator:  'Generation Workspace',
   apps:       'Generated Apps',
   deployment: 'Deployment',
   activity:   'Activity & Logs',
@@ -243,12 +244,27 @@ document.addEventListener('click', e => {
   const page = btn.dataset.page;
   if (page && PAGE_TITLES[page]) {
     e.preventDefault();
+    const analysisSlug = btn.dataset.analysisSlug;
+    const selectedApp = State.getSelectedApp();
+    if (analysisSlug && selectedApp?.slug === analysisSlug && selectedApp.analysis) {
+      State.setSelectedAnalysis(selectedApp.slug, selectedApp.analysis);
+    }
     navigateTo(page);
   }
 });
 
 // ── DASHBOARD ─────────────────────────────────────────────────────────────
 async function initDashboard() {
+  const retryBtn = document.getElementById('dashRetryBtn');
+  if (retryBtn && !retryBtn._wired) {
+    retryBtn._wired = true;
+    retryBtn.addEventListener('click', async () => {
+      retryBtn.disabled = true;
+      await Promise.all([loadAppsData(), loadActivity()]);
+      renderDashboard();
+      retryBtn.disabled = false;
+    });
+  }
   await loadAppsData();
   renderDashboard();
 }
@@ -256,32 +272,65 @@ async function initDashboard() {
 function renderDashboard() {
   const apps = State.getApps() || [];
   const activity = State.getActivity();
+  const appsError = State.getAppsError();
+  const appsLoaded = State.getApps() !== null;
 
   // Stats
   const analyzed = apps.length;
   const generated = apps.filter(a => a.has_app).length;
-  const deployed = activity.filter(a => a.type === 'deployment' && a.status === 'success').length;
+  const withoutApp = apps.filter(a => !a.has_app).length;
 
   const statEl = id => document.getElementById(id);
-  if (statEl('statAnalyzed')) statEl('statAnalyzed').textContent = analyzed;
-  if (statEl('statGenerated')) statEl('statGenerated').textContent = generated;
-  if (statEl('statDeployed')) statEl('statDeployed').textContent = deployed;
+  if (statEl('statAnalyzed')) statEl('statAnalyzed').textContent = appsLoaded ? analyzed : '—';
+  if (statEl('statGenerated')) statEl('statGenerated').textContent = appsLoaded ? generated : '—';
+  if (statEl('statDeployed')) statEl('statDeployed').textContent = appsLoaded ? withoutApp : '—';
 
   // Update apps count badge
   const badge = document.getElementById('appsCount');
-  if (badge && generated > 0) {
+  if (badge) {
     badge.textContent = generated;
-    badge.style.display = '';
+    badge.style.display = generated > 0 ? '' : 'none';
   }
+
+  const healthText = document.getElementById('backendHealthText');
+  const healthBadge = document.getElementById('backendHealthBadge');
+  const healthMark = document.getElementById('backendHealthMark');
+  const retryBtn = document.getElementById('dashRetryBtn');
+  if (healthText && healthBadge && healthMark) {
+    if (appsError) {
+      healthText.textContent = `The apps API could not be reached: ${appsError}`;
+      healthBadge.textContent = 'Unavailable';
+      healthBadge.className = 'backend-health-badge is-offline';
+      healthMark.className = 'backend-health-mark is-offline';
+    } else if (State.isAppsLoading() || State.getApps() === null) {
+      healthText.textContent = 'Checking connection with GET /api/apps…';
+      healthBadge.textContent = 'Checking';
+      healthBadge.className = 'backend-health-badge';
+      healthMark.className = 'backend-health-mark';
+    } else {
+      healthText.textContent = `GET /api/apps responded successfully · ${apps.length} package${apps.length === 1 ? '' : 's'} indexed`;
+      healthBadge.textContent = 'API reachable';
+      healthBadge.className = 'backend-health-badge is-online';
+      healthMark.className = 'backend-health-mark is-online';
+    }
+  }
+  if (retryBtn) retryBtn.hidden = !appsError && !State.getActivityError();
 
   // Recent apps
   const recentApps = document.getElementById('dashRecentApps');
   if (recentApps) {
-    if (apps.length === 0) {
-      recentApps.innerHTML = `<div style="padding:2rem;text-align:center;color:var(--text-dim);font-size:0.83rem">No apps yet. <button class="btn btn-ghost btn-sm" onclick="window.navigateTo('analyzer')">Analyze a model</button></div>`;
+    if (appsError && apps.length === 0) {
+      recentApps.innerHTML = `<div class="inline-error" role="status">Could not load packages: ${esc(appsError)} <button class="btn btn-ghost btn-sm" id="dashAppsRetryInline" type="button">Retry</button></div>`;
+      recentApps.querySelector('#dashAppsRetryInline')?.addEventListener('click', async () => {
+        await loadAppsData();
+        renderDashboard();
+      });
+    } else if (apps.length === 0) {
+      recentApps.innerHTML = `<div class="dashboard-empty">No packages have been indexed yet. <button class="btn btn-ghost btn-sm" data-page="analyzer" type="button">Analyze a repository</button></div>`;
     } else {
-      recentApps.innerHTML = apps.slice(0, 5).map(app => `
-        <div class="app-item-compact" onclick="window.navigateTo('apps');window.selectApp('${esc(app.slug)}')">
+      recentApps.innerHTML = `${appsError ? `<div class="apps-stale-warning" role="status">Refresh failed: ${esc(appsError)}. Showing previously loaded packages.</div>` : ''}
+        ${apps.slice(0, 5).map(app => `
+        <button class="app-item-compact" type="button" data-app-slug="${esc(app.slug)}" aria-label="Open ${esc(slugToDisplay(app.slug))}">
           <div class="app-icon-compact">
             <svg viewBox="0 0 20 20" fill="currentColor"><path fill-rule="evenodd" d="M12.316 3.051a1 1 0 01.633 1.265l-4 12a1 1 0 11-1.898-.632l4-12a1 1 0 011.265-.633zM5.707 6.293a1 1 0 010 1.414L3.414 10l2.293 2.293a1 1 0 11-1.414 1.414l-3-3a1 1 0 010-1.414l3-3a1 1 0 011.414 0zm8.586 0a1 1 0 011.414 0l3 3a1 1 0 010 1.414l-3 3a1 1 0 11-1.414-1.414L16.586 10l-2.293-2.293a1 1 0 010-1.414z" clip-rule="evenodd"/></svg>
           </div>
@@ -291,14 +340,22 @@ function renderDashboard() {
           </div>
           ${statusBadgeHtml(app.has_app ? 'generated' : 'partial')}
           <div class="app-date-compact">${formatDate(app.created_at)}</div>
-        </div>`).join('');
+        </button>`).join('')}`;
+      recentApps.querySelectorAll('[data-app-slug]').forEach(item => {
+        item.addEventListener('click', () => {
+          navigateTo('apps');
+          selectApp(item.dataset.appSlug);
+        });
+      });
     }
   }
 
   // Recent activity
   const actEl = document.getElementById('dashActivity');
   if (actEl) {
-    if (activity.length === 0) {
+    if (State.getActivityError()) {
+      actEl.innerHTML = `<div class="inline-error" role="status">Could not load activity: ${esc(State.getActivityError())}</div>`;
+    } else if (activity.length === 0) {
       actEl.innerHTML = `<div style="padding:2rem;text-align:center;color:var(--text-dim);font-size:0.83rem">No activity yet.</div>`;
     } else {
       actEl.innerHTML = activity.slice(0, 8).map(ev => `
@@ -313,6 +370,12 @@ function renderDashboard() {
     }
   }
 }
+
+State.subscribe('apps', renderDashboard);
+State.subscribe('appsError', renderDashboard);
+State.subscribe('appsLoading', renderDashboard);
+State.subscribe('activity', renderDashboard);
+State.subscribe('activityError', renderDashboard);
 
 // ── MODEL ANALYZER ────────────────────────────────────────────────────────
 let _analysisJobInterval = null;
@@ -347,14 +410,31 @@ function initAnalyzerPage() {
 }
 
 function startAnalysis() {
+  if (document.getElementById('analyzerBtn')?.disabled) return;
   const url = document.getElementById('analyzerUrl')?.value?.trim();
   if (!url) {
+    clearAnalyzerUI();
     showAnalyzerError('Please enter a model URL.');
+    return;
+  }
+  let parsedUrl;
+  try {
+    parsedUrl = new URL(url);
+  } catch {
+    clearAnalyzerUI();
+    showAnalyzerError('Enter a valid HTTPS URL for Hugging Face or GitHub.');
+    return;
+  }
+  if (parsedUrl.protocol !== 'https:' || !['huggingface.co', 'www.huggingface.co', 'github.com', 'www.github.com'].includes(parsedUrl.hostname.toLowerCase())) {
+    clearAnalyzerUI();
+    showAnalyzerError('Only HTTPS model URLs from huggingface.co or github.com are supported.');
     return;
   }
 
   clearAnalyzerUI();
-  showAnalysisProgress('Starting…', 'Connecting to backend', 5);
+  setAnalyzerBusy(true);
+  showAnalysisProgress('Submitting analysis…', 'Waiting for the backend job response');
+  renderProgressPills('', 'Submitting to backend');
 
   API.startAnalysis(url)
     .then(res => {
@@ -362,7 +442,7 @@ function startAnalysis() {
         pollAnalysisJob(res.job_id);
       } else if (res.result) {
         // synchronous result
-        handleAnalysisResult(res.result);
+        handleAnalysisResult(res.result, res.pipeline_status);
       } else {
         showAnalyzerError(res.error || 'Unknown error starting analysis');
       }
@@ -371,12 +451,14 @@ function startAnalysis() {
 }
 
 function pollAnalysisJob(jobId) {
-  let pct = 10;
-  const stages = ['parse', 'inspect', 'rea', 'analyze', 'generate', 'write', 'done'];
   const stageLabels = {
-    parse: 'Parsing URL', inspect: 'Inspecting repository',
-    rea: 'Inspecting model weights (REA)', analyze: 'Analyzing capabilities',
-    generate: 'Generating Gradio app', write: 'Writing output files', done: 'Done',
+    parse: 'Parsing repository URL',
+    inspect: 'Inspecting repository metadata',
+    rea: 'Running repository evidence analysis',
+    analyze: 'Analyzing model capabilities',
+    generate: 'Generating the application package',
+    write: 'Writing package files',
+    done: 'Analysis job completed',
   };
 
   if (_analysisJobInterval) clearInterval(_analysisJobInterval);
@@ -385,18 +467,15 @@ function pollAnalysisJob(jobId) {
     try {
       const status = await API.getAnalysisStatus(jobId);
       const stage = status.stage || 'analyzing';
-      const label = stageLabels[stage] || stage;
-      const stageIdx = stages.indexOf(stage);
-      pct = stageIdx >= 0 ? Math.min(95, 10 + (stageIdx / stages.length) * 85) : Math.min(pct + 5, 90);
-
-      showAnalysisProgress('Analyzing…', label, pct);
-      renderProgressPills(stages, stageLabels, stage);
+      const label = stageLabels[stage] || `Backend-reported stage: ${stage}`;
+      showAnalysisProgress('Analyzing repository…', `${label}. Detailed step results are returned when the job completes.`);
+      renderProgressPills(stage, label);
 
       if (status.status === 'done' || status.status === 'complete') {
         clearInterval(_analysisJobInterval);
         _analysisJobInterval = null;
         if (status.result) {
-          handleAnalysisResult(status.result);
+          handleAnalysisResult(status.result, status.pipeline_status);
         } else {
           showAnalyzerError('Analysis completed but no result was returned.');
         }
@@ -413,13 +492,14 @@ function pollAnalysisJob(jobId) {
   }, POLL_ANALYSIS);
 }
 
-function handleAnalysisResult(result) {
+function handleAnalysisResult(result, pipelineStatus = null) {
   hideAnalysisProgress();
+  setAnalyzerBusy(false);
   const slug = result.slug || result.source?.repo_id?.replace('/', '__');
   if (!slug) { showAnalyzerError('Result has no slug.'); return; }
-  State.setSelectedAnalysis(slug, result);
+  State.setSelectedAnalysis(slug, result, pipelineStatus);
   State.appendActivity({ type: 'analysis', status: result.status, message: `Analyzed ${slug}`, timestamp: new Date().toISOString() });
-  showAnalysisResult(slug, result);
+  showAnalysisResult(slug, result, pipelineStatus);
   if (result.artifact_status === 'saved' && result.generation_status === 'completed') {
     showToast('success', 'Files successfully saved', slugToDisplay(slug));
   } else if (result.generation_status === 'blocked' || result.artifact_status === 'analysis_only') {
@@ -441,37 +521,83 @@ function clearAnalyzerUI() {
   document.getElementById('analyzerUrlErr').style.display = 'none';
 }
 
+function setAnalyzerBusy(busy) {
+  const btn = document.getElementById('analyzerBtn');
+  const input = document.getElementById('analyzerUrl');
+  if (btn) {
+    btn.disabled = busy;
+    btn.setAttribute('aria-busy', String(busy));
+  }
+  if (input) input.disabled = busy;
+}
+
 function showAnalyzerError(msg) {
   hideAnalysisProgress();
+  setAnalyzerBusy(false);
   document.getElementById('analyzerError').style.display = '';
   document.getElementById('analyzerErrorMsg').textContent = msg;
   document.getElementById('analyzerProgress').style.display = 'none';
   showToast('error', 'Analysis failed', msg, 8000);
 }
 
-function showAnalysisProgress(title, sub, pct) {
+function showAnalysisProgress(title, sub) {
   document.getElementById('analyzerProgress').style.display = '';
   document.getElementById('analyzerProgressTitle').textContent = title;
   document.getElementById('analyzerProgressSub').textContent = sub;
-  document.getElementById('analyzerProgressBar').style.width = pct + '%';
+  const bar = document.getElementById('analyzerProgressBar');
+  bar.classList.add('indeterminate');
 }
 
 function hideAnalysisProgress() {
   document.getElementById('analyzerProgress').style.display = 'none';
+  document.getElementById('analyzerProgressBar')?.classList.remove('indeterminate');
 }
 
-function renderProgressPills(stages, labels, current) {
+function renderProgressPills(stage, label) {
   const container = document.getElementById('analyzerStages');
   if (!container) return;
-  const currentIdx = stages.indexOf(current);
-  container.innerHTML = stages.map((s, i) => {
-    const cls = i < currentIdx ? 'stage-pill done' : i === currentIdx ? 'stage-pill current' : 'stage-pill';
-    const icon = i < currentIdx ? '✓' : '';
-    return `<span class="${cls}">${icon ? icon + ' ' : ''}${esc(labels[s] || s)}</span>`;
-  }).join('');
+  const stageText = stage ? `Backend stage: ${label}` : label;
+  container.innerHTML = `<span class="stage-pill current">${esc(stageText)}</span>
+    <span class="progress-note">The API does not report granular live step progress.</span>`;
 }
 
-function showAnalysisResult(slug, analysis) {
+function pipelineStatusHtml(pipelineStatus, analysis) {
+  const steps = pipelineStatus?.steps;
+  if (Array.isArray(steps) && steps.length) {
+    return `<div class="pipeline-step-list">${steps.map(step => {
+      const status = ['ok', 'failed', 'blocked', 'skipped', 'pending'].includes(step.status) ? step.status : 'pending';
+      const icon = status === 'ok' ? '✓' : status === 'failed' ? '!' : status === 'blocked' ? '–' : '·';
+      return `<div class="pipeline-step pipeline-step--${status}">
+        <span class="pipeline-step-icon" aria-hidden="true">${icon}</span>
+        <span class="pipeline-step-copy"><strong>${esc(step.label || step.key || 'Pipeline step')}</strong>
+        ${step.detail ? `<small>${esc(step.detail)}</small>` : ''}</span>
+        <span class="pipeline-step-status">${esc(status)}</span>
+      </div>`;
+    }).join('')}</div>`;
+  }
+
+  const generation = analysis.generation_status;
+  const artifact = analysis.artifact_status;
+  const statusLine = (label, value, tone = '') => `<div class="pipeline-step ${tone ? `pipeline-step--${tone}` : ''}">
+    <span class="pipeline-step-copy"><strong>${esc(label)}</strong><small>${esc(value)}</small></span>
+  </div>`;
+  const generationLabel = generation === 'completed' ? 'completed'
+    : generation === 'blocked' ? 'blocked for this analysis'
+    : generation === 'failed' ? 'failed'
+    : 'not reported';
+  const artifactLabel = artifact === 'saved' ? 'saved'
+    : artifact === 'analysis_only' ? 'analysis-only report saved'
+    : artifact === 'missing' ? 'missing'
+    : 'not reported';
+  return `<div class="pipeline-step-list">
+    ${statusLine('Repository analysis', analysis.analysis_status || 'Result returned by the analysis API', 'ok')}
+    ${statusLine('Application generation', generationLabel, generation === 'completed' ? 'ok' : generation === 'blocked' ? 'blocked' : generation === 'failed' ? 'failed' : '')}
+    ${statusLine('Package artifacts', artifactLabel, artifact === 'saved' ? 'ok' : artifact === 'missing' ? 'failed' : '')}
+    <p class="pipeline-note">Detailed pipeline-step statuses were not included in this saved report.</p>
+  </div>`;
+}
+
+function showAnalysisResult(slug, analysis, pipelineStatus = State.getSelectedPipelineStatus()) {
   document.getElementById('analyzerResult').style.display = '';
   document.getElementById('analyzerProgress').style.display = 'none';
   document.getElementById('analyzerError').style.display = 'none';
@@ -507,25 +633,8 @@ function showAnalysisResult(slug, analysis) {
       <div class="meta-val">${v}</div>
     </div>`).join('');
 
-  const pipelineStatus = document.getElementById('analysisPipelineStatus');
-  if (pipelineStatus) {
-    const generation = a.generation_status;
-    const artifacts = a.artifact_status;
-    const rows = [
-      ['Analysis completed', a.analysis_status === 'completed'],
-      ['Code generation started', generation === 'completed' || generation === 'blocked' || generation === 'failed'],
-      ['Validation completed', generation === 'completed' && artifacts === 'saved'],
-      ['Files successfully saved', artifacts === 'saved'],
-    ];
-    pipelineStatus.innerHTML = rows.map(([label, complete]) =>
-      `<span class="pipeline-stage ${complete ? 'complete' : ''}">${complete ? '✓' : '○'} ${label}</span>`
-    ).join('');
-    if (generation === 'blocked') {
-      pipelineStatus.innerHTML += '<span class="pipeline-stage blocked">! Code generation intentionally blocked</span>';
-    } else if (generation === 'failed' || artifacts === 'missing') {
-      pipelineStatus.innerHTML += '<span class="pipeline-stage failed">! Generation failed; files were not saved</span>';
-    }
-  }
+  const pipelineEl = document.getElementById('analysisPipelineStatus');
+  if (pipelineEl) pipelineEl.innerHTML = pipelineStatusHtml(pipelineStatus, a);
 
   // Technical details
   const techContent = document.getElementById('analysisTechContent');
@@ -620,14 +729,149 @@ function initInsights() {
   document.getElementById('insightsEmpty').style.display = 'none';
   document.getElementById('insightsContent').style.display = '';
   document.getElementById('insightsModelName').textContent = slugToDisplay(slug);
-  document.getElementById('insightsModelTask').textContent = analysis.task || 'Task unknown';
+  document.getElementById('insightsModelTask').textContent =
+    `${analysis.task || 'Task not established'} · ${analysis.source?.canonical_url || analysis.source?.repo_id || slug}`;
 
   const continueBtn = document.getElementById('insightsContinueBtn');
   if (continueBtn && !continueBtn._wired) {
     continueBtn._wired = true;
     continueBtn.addEventListener('click', () => navigateTo('generator'));
   }
+  const downloadBtn = document.getElementById('downloadAnalysisReportBtn');
+  if (downloadBtn && !downloadBtn._wired) {
+    downloadBtn._wired = true;
+    downloadBtn.addEventListener('click', downloadAnalysisReport);
+  }
   renderInsights(analysis);
+  renderAnalysisReport(analysis, State.getSelectedPipelineStatus());
+}
+
+async function downloadAnalysisReport() {
+  const slug = State.getSelectedSlug();
+  const btn = document.getElementById('downloadAnalysisReportBtn');
+  if (!slug) return;
+  if (btn) btn.disabled = true;
+  try {
+    const result = await API.getAppFile(slug, 'analysis.json');
+    const blob = new Blob([result.content || ''], { type: 'application/json' });
+    const link = document.createElement('a');
+    const objectUrl = URL.createObjectURL(blob);
+    link.href = objectUrl;
+    link.download = 'analysis.json';
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+  } catch (err) {
+    showToast('error', 'Report download failed', err.message);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+function reportValue(value) {
+  if (value == null || value === '') return 'Not established';
+  if (Array.isArray(value)) {
+    return value.length
+      ? value.map(item => reportValue(item)).join(', ')
+      : 'None reported';
+  }
+  if (typeof value === 'object') {
+    const entries = Object.entries(value);
+    return entries.length
+      ? entries.map(([key, item]) => `${key}: ${reportValue(item)}`).join('; ')
+      : 'No fields reported';
+  }
+  return String(value);
+}
+
+function reportList(items, emptyText) {
+  if (!Array.isArray(items) || items.length === 0) return `<p class="report-empty">${esc(emptyText)}</p>`;
+  return `<ul class="report-list">${items.map(item => {
+    if (item && typeof item === 'object') {
+      const label = item.signal || item.field || item.source || item.origin || item.key || 'Finding';
+      const detail = item.detail || item.explanation || item.value || '';
+      const evidence = item.location || item.source_kind || '';
+      return `<li><strong>${esc(label)}</strong>${detail ? ` — ${esc(reportValue(detail))}` : ''}${evidence ? `<small> · ${esc(reportValue(evidence))}</small>` : ''}</li>`;
+    }
+    return `<li>${esc(reportValue(item))}</li>`;
+  }).join('')}</ul>`;
+}
+
+function renderAnalysisReport(analysis, pipelineStatus) {
+  const combined = analysis.combined_analysis || {};
+  const contract = combined.inference_contract || {};
+  const config = analysis.model_evidence?.config || {};
+  const evidence = Array.isArray(combined.evidence) ? combined.evidence
+    : Array.isArray(analysis.evidence_ledger) ? analysis.evidence_ledger : [];
+  const claimReport = analysis.claims || combined.claims || {};
+  const claims = Array.isArray(claimReport.claims) ? claimReport.claims : [];
+  const metadata = [
+    ['Repository', analysis.source?.repo_id || analysis.source?.canonical_url],
+    ['Repository URL', analysis.source?.canonical_url],
+    ['Task', analysis.task],
+    ['Framework', analysis.library],
+    ['Model type', config.model_type],
+    ['Architecture', config.architectures],
+    ['Revision', analysis.revision],
+    ['Parameters', analysis.hardware?.params ? formatParams(analysis.hardware.params) : null],
+    ['License', analysis.license],
+    ['Repository host', analysis.host],
+    ['Weight format', analysis.use_safetensors === true ? 'SafeTensors' : analysis.use_safetensors === false ? 'Pickle' : null],
+  ];
+  const metadataEl = document.getElementById('reportMetadata');
+  if (metadataEl) {
+    metadataEl.innerHTML = `<div class="report-contract-grid">${metadata.map(([label, value]) => `
+      <div class="report-contract-item">
+        <div class="report-contract-key">${esc(label)}</div>
+        <div class="report-contract-value">${esc(reportValue(value))}</div>
+      </div>`).join('')}</div>`;
+  }
+  const contractFields = [
+    ['Framework', contract.framework || analysis.library],
+    ['Loading strategy', contract.loading],
+    ['Input modalities', contract.inputs || analysis.input_modalities],
+    ['Output modalities', contract.outputs || analysis.output_modalities],
+    ['Input fields', analysis.inputs],
+    ['Output fields', analysis.outputs],
+    ['Inference calls', contract.inference_calls],
+    ['Preprocessing', contract.preprocessing],
+    ['Postprocessing', contract.postprocessing],
+    ['Weight formats', contract.weight_formats || (analysis.use_safetensors === true ? ['SafeTensors'] : analysis.use_safetensors === false ? ['Pickle'] : [])],
+    ['Contract verified', typeof contract.contract_verified === 'boolean' ? (contract.contract_verified ? 'Yes' : 'No') : null],
+    ['Unknowns', contract.unknown],
+  ];
+  const contractEl = document.getElementById('reportContract');
+  if (contractEl) {
+    contractEl.innerHTML = `<div class="report-contract-grid">${contractFields.map(([label, value]) => `
+      <div class="report-contract-item">
+        <div class="report-contract-key">${esc(label)}</div>
+        <div class="report-contract-value">${esc(reportValue(value))}</div>
+      </div>`).join('')}</div>`;
+  }
+
+  const evidenceEl = document.getElementById('reportEvidence');
+  if (evidenceEl) evidenceEl.innerHTML = reportList(evidence, 'No evidence records were included in this analysis.');
+
+  const validationEl = document.getElementById('reportValidation');
+  if (validationEl) {
+    const validationStep = Array.isArray(pipelineStatus?.steps)
+      ? pipelineStatus.steps.find(step => step.key === 'validation') : null;
+    const summary = claimReport.summary;
+    const claimStatuses = summary?.by_status
+      ? Object.entries(summary.by_status).map(([status, count]) => `${status}: ${count}`).join(' · ')
+      : '';
+    const claimSummary = summary
+      ? `<p class="report-validation-summary">${esc(String(summary.total ?? claims.length))} claims${claimStatuses ? ` · ${esc(claimStatuses)}` : ''}</p>`
+      : '';
+    const pipelineFinding = validationStep
+      ? `<p class="report-validation-summary">Generated-code validation: <strong>${esc(validationStep.status)}</strong>${validationStep.detail ? ` — ${esc(validationStep.detail)}` : ''}</p>`
+      : analysis.generation_status === 'completed'
+        ? '<p class="report-validation-summary">Generation reports completed; the detailed validation step was not included in analysis.json.</p>'
+        : '<p class="report-empty">No generated-code validation result was reported.</p>';
+    validationEl.innerHTML = `${pipelineFinding}${claimSummary}${reportList(claims, 'No claim-level validation findings were included.')}`;
+  }
+
+  const raw = document.getElementById('reportRawJson');
+  if (raw) raw.textContent = JSON.stringify(analysis, null, 2);
 }
 
 function renderInsights(a) {
@@ -650,7 +894,7 @@ function renderInsights(a) {
   if (!a.trust_remote_code) strengths.push('No remote code execution required');
   if (a.license && a.license !== 'Unknown') strengths.push(`License: ${a.license}`);
   if (hw.params && hw.params < 500_000_000) strengths.push(`Relatively small model (${formatParams(hw.params)} params)`);
-  if (strengths.length === 0) strengths.push('Model analysis completed successfully');
+  if (strengths.length === 0) strengths.push('No specific strengths were reported by the analysis');
 
   cards.push(insightCardHtml('strengths', 'strengths', 'Model Strengths',
     `<svg viewBox="0 0 20 20" fill="currentColor"><path fill-rule="evenodd" d="M6.267 3.455a3.066 3.066 0 001.745-.723 3.066 3.066 0 013.976 0 3.066 3.066 0 001.745.723 3.066 3.066 0 012.812 2.812c.051.643.304 1.254.723 1.745a3.066 3.066 0 010 3.976 3.066 3.066 0 00-.723 1.745 3.066 3.066 0 01-2.812 2.812 3.066 3.066 0 00-1.745.723 3.066 3.066 0 01-3.976 0 3.066 3.066 0 00-1.745-.723 3.066 3.066 0 01-2.812-2.812 3.066 3.066 0 00-.723-1.745 3.066 3.066 0 010-3.976 3.066 3.066 0 00.723-1.745 3.066 3.066 0 012.812-2.812zm7.44 5.252a1 1 0 00-1.414-1.414L9 10.586 7.707 9.293a1 1 0 00-1.414 1.414l2 2a1 1 0 001.414 0l4-4z" clip-rule="evenodd"/></svg>`,
@@ -664,7 +908,7 @@ function renderInsights(a) {
   if (hw.needs_gpu && !hw.fits_free_colab_t4) limits.push('Requires GPU — may not fit free Colab tier');
   if (hw.exceeds_colab) limits.push('Model is too large for any single Colab GPU');
   if (a.gated) limits.push('Gated model — requires HuggingFace token and access approval');
-  if (limits.length === 0) limits.push('No significant limitations found');
+  if (limits.length === 0) limits.push('No warnings or limitations were reported by the analysis');
 
   cards.push(insightCardHtml('limits', 'limits', 'Limitations',
     `<svg viewBox="0 0 20 20" fill="currentColor"><path fill-rule="evenodd" d="M8.257 3.099c.765-1.36 2.722-1.36 3.486 0l5.58 9.92c.75 1.334-.213 2.98-1.742 2.98H4.42c-1.53 0-2.493-1.646-1.743-2.98l5.58-9.92zM11 13a1 1 0 11-2 0 1 1 0 012 0zm-1-8a1 1 0 00-1 1v3a1 1 0 002 0V6a1 1 0 00-1-1z" clip-rule="evenodd"/></svg>`,
@@ -685,29 +929,11 @@ function renderInsights(a) {
     [
       `Recommended: ${hw.recommended_runtime || '—'}`,
       hw.est_vram_gb_fp16 ? `Estimated VRAM: ~${hw.est_vram_gb_fp16} GiB (fp16)` : null,
-      hw.runs_locally_cpu ? '✓ Runs on CPU (no GPU needed for small inputs)' : 'Requires GPU for inference',
-      hw.fits_free_colab_t4 ? '✓ Fits free Colab T4' : (hw.suggest_4bit ? 'Use 4-bit quantization on T4' : ''),
+      hw.runs_locally_cpu ? 'Runs locally on CPU' : null,
+      hw.needs_gpu ? 'GPU recommended by analysis' : null,
+      hw.fits_free_colab_t4 ? 'Fits free Colab T4' : null,
+      hw.suggest_4bit ? '4-bit quantization is suggested' : null,
     ].filter(Boolean)
-  ));
-
-  // Fine-tuning
-  const ftItems = [];
-  const lib = a.library;
-  if (lib === 'transformers') {
-    ftItems.push('Fine-tuning supported via Hugging Face Trainer API');
-    ftItems.push('LoRA/PEFT fine-tuning available for most architectures');
-    if (hw.params && hw.params < 1_000_000_000) ftItems.push('Parameter count allows full fine-tuning on a single GPU');
-    else ftItems.push('Large model — use LoRA/QLoRA for efficient fine-tuning');
-  } else if (lib === 'diffusers') {
-    ftItems.push('DreamBooth fine-tuning supported');
-    ftItems.push('LoRA for diffusion models is widely supported');
-  } else {
-    ftItems.push('Fine-tuning depends on the framework used');
-  }
-
-  cards.push(insightCardHtml('finetune', 'finetune', 'Fine-tuning Feasibility',
-    `<svg viewBox="0 0 20 20" fill="currentColor"><path d="M13.586 3.586a2 2 0 112.828 2.828l-.793.793-2.828-2.828.793-.793zM11.379 5.793L3 14.172V17h2.828l8.38-8.379-2.83-2.828z"/></svg>`,
-    ftItems
   ));
 
   // Dependencies
@@ -775,6 +1001,26 @@ function initGenerator() {
       <div style="margin-top:0.75rem">${statusBadgeHtml(analysis.status)}</div>`;
   }
 
+  const pipelineStatus = State.getSelectedPipelineStatus();
+  const eligibilityStep = pipelineStatus?.steps?.find(step => step.key === 'eligibility');
+  const explicitlyBlocked = analysis.generation_status === 'blocked'
+    || pipelineStatus?.analysis_only === true
+    || eligibilityStep?.status === 'blocked';
+  const eligibility = document.getElementById('generatorEligibility');
+  if (eligibility) {
+    const reason = (analysis.generation_blocked_reasons || analysis.reasons || [])[0]
+      || eligibilityStep?.detail
+      || 'The backend reported that this analysis is not eligible for app generation.';
+    eligibility.className = `generator-eligibility ${explicitlyBlocked ? 'is-blocked' : 'is-available'}`;
+    eligibility.textContent = explicitlyBlocked
+      ? `Generation unavailable: ${reason}`
+      : analysis.generation_status === 'completed'
+        ? 'The latest analysis reports a generated package. Regeneration is available.'
+        : analysis.generation_status === 'failed'
+          ? 'The last generation attempt failed. You can ask the backend to retry.'
+          : 'Generation eligibility will be checked by the backend when requested.';
+  }
+
   // Capabilities list
   const capsList = document.getElementById('generatorCapsList');
   const caps = (analysis.capabilities || []).filter(c => c.status === 'supported' && c.builds_interface !== false);
@@ -796,6 +1042,7 @@ function initGenerator() {
 
   // Wire generate button
   const btn = document.getElementById('generatorBtn');
+  if (btn) btn.disabled = explicitlyBlocked;
   if (btn && !btn._wired) {
     btn._wired = true;
     btn.addEventListener('click', () => startGeneration(slug));
@@ -821,12 +1068,9 @@ function initGenerator() {
 }
 
 function startGeneration(slug) {
-  document.getElementById('generationSuccess').style.display = 'none';
-  document.getElementById('generationError').style.display = 'none';
-  document.getElementById('generationProgress').style.display = '';
-
-  const btn = document.getElementById('generatorBtn');
-  if (btn) btn.disabled = true;
+  setGenerationUi(generationUiElements(), 'loading');
+  document.getElementById('generationProgressSub').textContent = 'Submitting generation request to the backend…';
+  renderGenStages(null, 'Submitting request');
 
   API.generateApp(slug)
     .then(res => {
@@ -841,27 +1085,45 @@ function startGeneration(slug) {
     .catch(err => showGenerationError(err.message));
 }
 
+function generationUiElements() {
+  return {
+    progress: document.getElementById('generationProgress'),
+    success: document.getElementById('generationSuccess'),
+    error: document.getElementById('generationError'),
+    errorMessage: document.getElementById('generationErrorMsg'),
+    button: document.getElementById('generatorBtn'),
+  };
+}
+
 function pollGenerationJob(jobId, slug) {
-  const stages = ['Validating analysis', 'Building generation request', 'Generating with AI model', 'Validating output', 'Writing files'];
-  let stageIdx = 0;
+  const stageLabels = {
+    loading_analysis: 'Loading the saved analysis',
+    parsing_analysis: 'Reading generation inputs',
+    generating: 'Generating the application package',
+    done: 'Generation job completed',
+  };
 
   if (_generationPollInterval) clearInterval(_generationPollInterval);
 
   _generationPollInterval = setInterval(async () => {
     try {
       const status = await API.getGenerationStatus(jobId);
-      stageIdx = Math.min(stageIdx + 1, stages.length - 1);
-      document.getElementById('generationProgressSub').textContent = stages[stageIdx] || 'Working…';
-      renderGenStages(stages, stageIdx);
+      const label = stageLabels[status.stage] || (status.stage ? `Backend-reported stage: ${status.stage}` : 'Waiting for backend status');
+      document.getElementById('generationProgressSub').textContent = label;
+      renderGenStages(status.pipeline_status, status.stage ? label : 'Waiting for backend status');
 
       if (status.status === 'done' || status.status === 'complete') {
         clearInterval(_generationPollInterval);
         _generationPollInterval = null;
-        handleGenerationResult(slug, status.result || { slug, files: status.files });
+        handleGenerationResult(slug, status.result || { slug, files: status.files }, status.pipeline_status, true);
       } else if (status.status === 'error' || status.status === 'failed') {
         clearInterval(_generationPollInterval);
         _generationPollInterval = null;
         showGenerationError(status.error || 'Generation failed');
+      } else if (status.status !== 'pending' && status.status !== 'running') {
+        clearInterval(_generationPollInterval);
+        _generationPollInterval = null;
+        showGenerationError(`The backend returned an unexpected generation status: ${status.status || 'empty status'}.`);
       }
     } catch (err) {
       clearInterval(_generationPollInterval);
@@ -871,70 +1133,87 @@ function pollGenerationJob(jobId, slug) {
   }, 2000);
 }
 
-function handleGenerationResult(slug, result) {
-  document.getElementById('generationProgress').style.display = 'none';
-  const btn = document.getElementById('generatorBtn');
-  if (btn) btn.disabled = false;
-
-  if (result && (result.files || result.slug)) {
-    showGenerationSuccess(slug, result.files || []);
+function handleGenerationResult(slug, result, pipelineStatus = null, jobComplete = false) {
+  if (jobComplete || pipelineStatus?.generation_succeeded === true || (Array.isArray(result?.files) && result.files.length > 0)) {
+    showGenerationSuccess(slug, Array.isArray(result?.files) ? result.files : []);
     State.appendActivity({ type: 'generation', status: 'success', message: `Generated app for ${slug}`, timestamp: new Date().toISOString() });
-    showToast('success', 'App generated!', slug);
+    showToast('success', 'Generation job completed', slug);
     loadAppsData();
   } else {
-    showGenerationError(result?.error || 'Generation did not produce files');
+    showGenerationError(pipelineStatus?.error || result?.error || 'The backend did not confirm a completed generation job.');
   }
 }
 
 function showGenerationSuccess(slug, files) {
-  document.getElementById('generationProgress').style.display = 'none';
-  document.getElementById('generationError').style.display = 'none';
-  document.getElementById('generationSuccess').style.display = '';
+  setGenerationUi(generationUiElements(), 'success');
 
-  document.getElementById('generationSuccessMsg').textContent = `Files written to output/${slug}/`;
+  document.getElementById('generationSuccessMsg').textContent = `The backend reported generation complete for output/${slug}/.`;
   const fileList = document.getElementById('generatedFilesList');
-  if (fileList && files.length > 0) {
+  if (fileList && Array.isArray(files) && files.length > 0) {
     fileList.innerHTML = files.map(f => `
       <span class="file-chip">
         <svg viewBox="0 0 20 20" fill="currentColor"><path fill-rule="evenodd" d="M4 4a2 2 0 012-2h4.586A2 2 0 0112 2.586L15.414 6A2 2 0 0116 7.414V16a2 2 0 01-2 2H6a2 2 0 01-2-2V4z" clip-rule="evenodd"/></svg>
         ${esc(f)}
       </span>`).join('');
   } else {
-    fileList.innerHTML = `<span class="file-chip"><svg viewBox="0 0 20 20" fill="currentColor"><path fill-rule="evenodd" d="M4 4a2 2 0 012-2h4.586A2 2 0 0112 2.586L15.414 6A2 2 0 0116 7.414V16a2 2 0 01-2 2H6a2 2 0 01-2-2V4z" clip-rule="evenodd"/></svg>app.py</span><span class="file-chip">requirements.txt</span><span class="file-chip">analysis.json</span><span class="file-chip">colab_notebook.ipynb</span><span class="file-chip">run_local.bat</span>`;
+    fileList.innerHTML = '<p class="report-empty">No file list was returned with the completed job. Refresh Generated Applications to inspect the package files.</p>';
   }
 }
 
 function showGenerationError(msg) {
-  document.getElementById('generationProgress').style.display = 'none';
-  document.getElementById('generationSuccess').style.display = 'none';
-  document.getElementById('generationError').style.display = '';
-  document.getElementById('generationErrorMsg').textContent = msg;
-  const btn = document.getElementById('generatorBtn');
-  if (btn) btn.disabled = false;
+  setGenerationUi(generationUiElements(), 'error', msg);
   showToast('error', 'Generation failed', msg, 8000);
 }
 
-function renderGenStages(stages, currentIdx) {
+function renderGenStages(pipelineStatus, currentLabel) {
   const container = document.getElementById('generationStages');
   if (!container) return;
-  container.innerHTML = stages.map((s, i) => {
-    const cls = i < currentIdx ? 'done' : i === currentIdx ? 'current' : '';
-    return `<div class="gen-stage-item ${cls}">
-      <div class="gen-stage-indicator">${i < currentIdx ? '✓' : ''}</div>
-      ${esc(s)}
-    </div>`;
-  }).join('');
+  if (Array.isArray(pipelineStatus?.steps) && pipelineStatus.steps.length) {
+    const steps = new Map(pipelineStatus.steps.map(step => [step.key, step]));
+    const analysisStep = steps.get('analysis');
+    const contract = State.getSelectedAnalysis()?.combined_analysis?.inference_contract;
+    const contractStatus = contract?.available === true ? 'reported' : 'unknown';
+    const contractDetail = contract?.unknown?.length
+      ? `Analysis left unknown: ${contract.unknown.join(', ')}`
+      : 'Inference-contract detection is part of analysis; the API reports no separate step.';
+    const viewStages = [
+      ['inspection', 'Repository inspection', steps.get('inspection')],
+      ['analysis', 'Capability analysis', analysisStep],
+      ['contract', 'Inference contract (included in analysis)', {
+        status: contractStatus,
+        detail: contractDetail,
+      }],
+      ['generation', 'Code generation', steps.get('generation')],
+      ['validation', 'Static validation', steps.get('validation')],
+      ['writing', 'Package creation', steps.get('writing')],
+    ];
+    container.innerHTML = `<div class="pipeline-step-list">${viewStages.map(([key, label, step]) => {
+      const status = ['ok', 'failed', 'blocked', 'skipped', 'pending', 'reported', 'unknown'].includes(step?.status)
+        ? step.status : 'unreported';
+      const detail = step?.detail || (key === 'contract' ? '' : 'No detailed status was returned for this step.');
+      const icon = status === 'ok' || status === 'reported' ? '✓'
+        : status === 'failed' ? '!' : status === 'blocked' ? '–' : '·';
+      return `<div class="pipeline-step pipeline-step--${status}">
+        <span class="pipeline-step-icon" aria-hidden="true">${icon}</span>
+        <span class="pipeline-step-copy"><strong>${esc(label)}</strong>${detail ? `<small>${esc(detail)}</small>` : ''}</span>
+        <span class="pipeline-step-status">${esc(status)}</span>
+      </div>`;
+    }).join('')}</div>`;
+    return;
+  }
+  container.innerHTML = `<div class="gen-stage-item current">${esc(currentLabel)}</div>
+    <p class="progress-note">The generation API reports coarse job stages only until the pipeline finishes; the six workflow stages remain unreported until then.</p>`;
 }
 
 // ── GENERATED APPS ────────────────────────────────────────────────────────
 async function loadAppsData() {
+  State.setAppsError(null);
   State.setAppsLoading(true);
   try {
     const apps = await API.listApps();
     State.setApps(apps || []);
   } catch (err) {
-    State.setApps([]);
-    console.warn('Could not load apps:', err.message);
+    State.setAppsError(err.message);
   }
 }
 
@@ -955,6 +1234,8 @@ function initAppsPage() {
   }
 
   State.subscribe('apps', renderAppsList);
+  State.subscribe('appsError', renderAppsList);
+  State.subscribe('appsLoading', renderAppsList);
 }
 
 function renderAppsList() {
@@ -963,21 +1244,26 @@ function renderAppsList() {
   if (!container) return;
 
   if (apps === null || State.isAppsLoading()) {
-    container.innerHTML = `<div class="loading-state"><div class="spinner"></div><span>Loading…</span></div>`;
+    container.innerHTML = State.getAppsError()
+      ? `<div class="apps-load-error" role="alert"><strong>Could not load generated applications.</strong><p>${esc(State.getAppsError())}</p><button class="btn btn-secondary btn-sm" id="appsRetryErrorBtn" type="button">Retry</button></div>`
+      : `<div class="loading-state"><div class="spinner"></div><span>Loading…</span></div>`;
+    container.querySelector('#appsRetryErrorBtn')?.addEventListener('click', () => loadAppsData());
     return;
   }
 
   const q = (document.getElementById('appsSearch')?.value || '').toLowerCase();
-  const filtered = apps.filter(a => !q || a.slug.toLowerCase().includes(q) || (a.task || '').toLowerCase().includes(q));
+  const filtered = apps.filter(a => !q || (a.slug || '').toLowerCase().includes(q) || (a.task || '').toLowerCase().includes(q));
 
   if (filtered.length === 0) {
-    container.innerHTML = `<div class="empty-state" style="padding:3rem"><p style="color:var(--text-dim);font-size:0.85rem">${q ? 'No apps match your search.' : 'No apps found in output directory.'}</p></div>`;
+    container.innerHTML = `${State.getAppsError() ? `<div class="apps-stale-warning" role="status">Refresh failed: ${esc(State.getAppsError())}. Showing the last loaded results.</div>` : ''}
+      <div class="empty-state" style="padding:3rem"><p style="color:var(--text-dim);font-size:0.85rem">${q ? 'No apps match your search.' : 'No applications are available in the output directory.'}</p></div>`;
     return;
   }
 
   const selectedSlug = State.getSelectedApp()?.slug;
-  container.innerHTML = filtered.map(app => `
-    <div class="app-list-item ${app.slug === selectedSlug ? 'selected' : ''}" data-slug="${esc(app.slug)}">
+  container.innerHTML = `${State.getAppsError() ? `<div class="apps-stale-warning" role="status">Refresh failed: ${esc(State.getAppsError())}. Showing the last loaded results.</div>` : ''}
+    ${filtered.map(app => `
+    <button class="app-list-item ${app.slug === selectedSlug ? 'selected' : ''}" type="button" data-slug="${esc(app.slug)}" aria-label="Open ${esc(slugToDisplay(app.slug))}">
       <div class="app-list-icon">${taskEmoji(app.task || '')}</div>
       <div style="flex:1;min-width:0">
         <div class="app-list-name">${esc(slugToDisplay(app.slug))}</div>
@@ -985,7 +1271,7 @@ function renderAppsList() {
         <div class="app-list-date">${formatDate(app.created_at)}</div>
       </div>
       ${statusBadgeHtml(app.has_app ? 'generated' : 'partial')}
-    </div>`).join('');
+    </button>`).join('')}`;
 
   container.querySelectorAll('.app-list-item').forEach(el => {
     el.addEventListener('click', () => selectApp(el.dataset.slug));
@@ -1025,6 +1311,7 @@ function renderAppDetail(app) {
   const a = app.analysis || {};
   const files = app.files || [];
   const hw = a.hardware || {};
+  const launcherFile = files.find(file => /^run_.+\.bat$/i.test(file));
 
   detail.innerHTML = `
     <div class="app-detail-header">
@@ -1033,11 +1320,12 @@ function renderAppDetail(app) {
         <div class="app-detail-id">${esc(app.slug)}</div>
         <div style="margin-top:0.4rem;display:flex;gap:0.4rem;flex-wrap:wrap">
           ${statusBadgeHtml(app.has_app ? 'generated' : 'partial')}
+          ${app.readiness?.state ? `<span class="badge badge--neutral">Package ${esc(app.readiness.state)}</span>` : ''}
           ${app.task ? `<span class="badge badge--info">${esc(app.task)}</span>` : ''}
         </div>
       </div>
       <div class="app-detail-actions">
-        <button class="btn btn-secondary btn-sm" id="goToInsightsBtnDetail">Insights</button>
+        <button class="btn btn-secondary btn-sm" id="goToInsightsBtnDetail" data-page="insights" data-analysis-slug="${esc(app.slug)}">Analysis report</button>
         <button class="btn btn-primary btn-sm" id="deployFromAppsBtn" data-slug="${esc(app.slug)}">Deploy →</button>
       </div>
     </div>
@@ -1062,19 +1350,17 @@ function renderAppDetail(app) {
       <!-- Actions -->
       <div style="display:flex;gap:0.5rem;flex-wrap:wrap;margin-top:1rem">
         <button class="btn btn-secondary btn-sm" id="validateAppBtn" data-slug="${esc(app.slug)}">Validate</button>
-        ${app.has_app && files.includes('run_local.bat') ? `
-          <button class="btn btn-secondary btn-sm" id="downloadLocalBatBtn">Download BAT</button>
+        ${app.has_app && launcherFile ? `
+          <button class="btn btn-secondary btn-sm" id="downloadLocalBatBtn" data-file="${esc(launcherFile)}">Download ${esc(launcherFile)}</button>
           <button class="btn btn-ghost btn-sm" id="localInstructionsBtn">Local instructions</button>
         ` : ''}
         ${app.has_app ? `<button class="btn btn-ghost btn-sm" id="regenBtn" data-slug="${esc(app.slug)}">Regenerate</button>` : `<button class="btn btn-primary btn-sm" id="genFromDetailBtn">Generate App</button>`}
       </div>
+      <div class="validation-result" id="appValidationResult" role="status" aria-live="polite">
+        <span class="badge badge--neutral">Validation not checked</span>
+      </div>
+      ${app.has_app && launcherFile ? `<p class="app-launch-note">Local launch: download <code>${esc(launcherFile)}</code>, keep it beside the generated app files, and run it on a Windows machine with the required Python version.</p>` : ''}
     </div>`;
-
-  // Wire insights button (in dynamic HTML - can't use onclick in ES module scope)
-  detail.querySelector('#goToInsightsBtnDetail')?.addEventListener('click', () => {
-    if (app.analysis) State.setSelectedAnalysis(app.slug, app.analysis);
-    navigateTo('insights');
-  });
 
   // Wire deploy button
   detail.querySelector('#deployFromAppsBtn')?.addEventListener('click', () => {
@@ -1086,17 +1372,26 @@ function renderAppDetail(app) {
 
   // Wire validate
   detail.querySelector('#validateAppBtn')?.addEventListener('click', async (e) => {
-    const slug = e.target.dataset.slug;
-    e.target.disabled = true;
-    e.target.textContent = 'Validating…';
+    const button = e.currentTarget;
+    const slug = button.dataset.slug;
+    const resultEl = detail.querySelector('#appValidationResult');
+    button.disabled = true;
+    button.textContent = 'Validating…';
+    if (resultEl) resultEl.innerHTML = '<span class="badge badge--neutral">Validation running</span>';
     try {
       const res = await API.validateApp(slug);
+      if (resultEl) {
+        const report = res.report ? `<details><summary>Validation report</summary><pre>${esc(JSON.stringify(res.report, null, 2))}</pre></details>` : '';
+        resultEl.innerHTML = `<span class="badge badge--${res.ok ? 'success' : 'warning'}">${res.ok ? 'Validation passed' : 'Validation did not pass'}</span>
+          <span>${esc(res.message || '')}</span>${report}`;
+      }
       showToast(res.ok ? 'success' : 'warning', res.ok ? 'Validation passed' : 'Validation warnings', res.message || '');
     } catch (err) {
+      if (resultEl) resultEl.innerHTML = `<span class="badge badge--error">Validation request failed</span><span>${esc(err.message)}</span>`;
       showToast('error', 'Validation failed', err.message);
     } finally {
-      e.target.disabled = false;
-      e.target.textContent = 'Validate';
+      button.disabled = false;
+      button.textContent = 'Validate again';
     }
   });
 
@@ -1112,11 +1407,8 @@ function renderAppDetail(app) {
     navigateTo('generator');
   });
 
-  detail.querySelector('#downloadLocalBatBtn')?.addEventListener('click', () => {
-    downloadLocalLauncher(app.slug);
-  });
   detail.querySelector('#localInstructionsBtn')?.addEventListener('click', () => {
-    showToast('info', 'Local deployment', 'Download run_local.bat, place it beside app.py and requirements.txt, then double-click it. Keep the terminal open while Gradio is running.', 9000);
+    showToast('info', 'Local launch instructions', `Download ${launcherFile}, place it beside app.py and requirements.txt, then run it on Windows.`, 9000);
   });
 
   // File tabs
@@ -1132,20 +1424,25 @@ function renderAppDetail(app) {
     });
   }
 
-  async function downloadLocalLauncher(slug) {
+  async function downloadLocalLauncher(slug, filename) {
     try {
-      const result = await API.getAppFile(slug, 'run_local.bat');
+      const result = await API.getAppFile(slug, filename);
       const blob = new Blob([result.content], { type: 'application/bat' });
       const link = document.createElement('a');
-      link.href = URL.createObjectURL(blob);
-      link.download = 'run_local.bat';
+      const objectUrl = URL.createObjectURL(blob);
+      link.href = objectUrl;
+      link.download = filename;
       link.click();
-      URL.revokeObjectURL(link.href);
-      showToast('success', 'BAT file downloaded', 'run_local.bat is ready to launch locally.');
+      setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+      showToast('success', 'Launcher downloaded', `${filename} is ready to launch locally.`);
     } catch (err) {
       showToast('error', 'Download failed', err.message);
     }
   }
+
+  detail.querySelector('#downloadLocalBatBtn')?.addEventListener('click', event => {
+    downloadLocalLauncher(app.slug, event.currentTarget.dataset.file);
+  });
 }
 
 async function loadAppFile(slug, filename) {
@@ -1622,14 +1919,15 @@ function initActivity() {
   });
 
   State.subscribe('activity', renderActivity);
+  State.subscribe('activityError', renderActivity);
 }
 
 async function loadActivity() {
   try {
     const events = await API.getActivity(200);
     State.setActivity(events || []);
-  } catch {
-    // Not critical
+  } catch (err) {
+    State.setActivityError(err.message);
   }
   renderActivity();
 }
@@ -1644,6 +1942,7 @@ const ACT_TYPE_ICONS = {
 function renderActivity() {
   const container = document.getElementById('activityList');
   if (!container) return;
+  const activityError = State.getActivityError();
   let events = State.getActivity();
   if (_activityFilter !== 'all') {
     events = events.filter(e => {
@@ -1653,11 +1952,15 @@ function renderActivity() {
   }
 
   if (events.length === 0) {
-    container.innerHTML = `<div class="empty-state" style="padding:3rem"><p style="color:var(--text-dim);font-size:0.85rem">No activity found.</p></div>`;
+    container.innerHTML = activityError
+      ? `<div class="apps-load-error" role="alert"><strong>Could not load activity.</strong><p>${esc(activityError)}</p><button class="btn btn-secondary btn-sm" id="activityRetryErrorBtn" type="button">Retry</button></div>`
+      : `<div class="empty-state" style="padding:3rem"><p style="color:var(--text-dim);font-size:0.85rem">No activity found.</p></div>`;
+    container.querySelector('#activityRetryErrorBtn')?.addEventListener('click', loadActivity);
     return;
   }
 
-  container.innerHTML = events.slice(0, 200).map(ev => {
+  container.innerHTML = `${activityError ? `<div class="apps-stale-warning" role="status">Activity refresh failed: ${esc(activityError)}. Showing previously loaded events.</div>` : ''}
+    ${events.slice(0, 200).map(ev => {
     const iconClass = `act-icon--${ev.type || 'analysis'}`;
     const icon = ACT_TYPE_ICONS[ev.type] || ACT_TYPE_ICONS.analysis;
     const ts = ev.timestamp ? new Date(ev.timestamp).getTime() : Date.now();
@@ -1672,13 +1975,12 @@ function renderActivity() {
         </div>
         <div class="activity-full-badge">${statusBadgeHtml(ev.status)}</div>
       </div>`;
-  }).join('');
+  }).join('')}`;
 }
 
 // ── Bootstrap ─────────────────────────────────────────────────────────────
 async function init() {
-  // Load initial data (explicit calls — startPoll no longer calls immediately)
-  await loadAppsData();
+  // Dashboard startup performs the first package request and owns its error state.
   loadActivity();
 
   // Periodic refresh every 10s (not on startup — already loaded above)
