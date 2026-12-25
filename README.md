@@ -126,100 +126,74 @@ tests/             offline tests using a fake Hugging Face/GitHub transport (tes
 ## Verification status
 
 Offline unit and end-to-end tests (fake network) cover inspection, analysis, generation, validation, notebook generation and
-the pipeline. On this Windows setup, the current frontend/API responded locally and a live DistilBERT analysis generated and
-saved the app, requirements, loader and notebook. The generated app then ran locally and returned a POSITIVE result for a
-positive test sentence. **A real Colab run and the optional REA integration remain unverified.** See `RUN_GUIDE.md` for setup
-and current test status.
+the pipeline. The latest Python suite reports 1,462 passed and 1 skipped; the frontend Node suite reports 3 passed. A local
+no-provider demo smoke test exercised health, UI mode injection, analysis/job polling, generation/job polling, static
+validation, app listing, and rejection of non-fixture URLs. **The Docker image and public Render deployment were not
+verified** because the Docker Desktop Linux engine is unavailable here. Browser-based visual/responsive and console testing
+was also unavailable because the local Playwright Chromium executable is missing. A real Colab run and optional REA
+integration remain unverified. See `RUN_GUIDE.md`.
 
 ## Production deployment (Render)
 
-The deployment files define **one Docker-based Render web service**. It serves the existing static frontend and `/api` routes
-from the same origin, installs OpenCode in the Linux image, and stores generated packages under `/var/data/output` on a
-10 GB Render persistent disk. This is intentionally a single instance: job status is currently process-local, and Render
-persistent disks cannot be shared by multiple service instances.
+The repository's `render.yaml` configures **one Docker-based Render Free web service**. It serves the existing static
+frontend and API from one origin, uses Render's dynamic `PORT`, binds to `0.0.0.0`, and exposes `GET /health`. Singapore is
+selected as the service region. The Docker entrypoint creates the configured output folder at startup.
 
-The container uses Python 3.11 from the Node 22 Debian base image and pins the production Gradio dependency in
-`requirements.txt`. The API remains the existing standard-library HTTP server (threaded); Uvicorn/ASGI is not a drop-in
-replacement for its handler and routing code. The server reads Render's `PORT`, binds to `0.0.0.0` in production, and serves
-`GET /health` for Render health checks.
+### Public demo behavior
 
-### Deployment configuration and credentials
+Render runs with `M2G_DEMO_MODE=1`. No OpenCode/provider, Hugging Face, GitHub, database, or REA credentials are required.
+The demo accepts only the built-in DistilBERT sample URL and uses local deterministic fixture metadata with the production
+capability analyzer. It does **not** fetch that repository, load model weights, or perform inference. Generate App creates
+a clearly labeled demo-only Gradio package and runs the existing static code validator; generated demo output is not a
+real model application.
 
-`render.yaml` sets these production values:
-
-| Variable | Purpose |
-|---|---|
-| `M2G_ENV=production` | Enables production error/path handling and per-client submission throttling. |
-| `M2G_API_HOST=0.0.0.0` | Public container bind address. `PORT` is assigned by Render. |
-| `M2G_OUTPUT_DIR=/var/data/output` | Generated packages on the persistent disk. |
-| `M2G_ENABLE_REMOTE_OPERATIONS=0` | Disables server-hosted local app execution and Colab CLI operations on the public service. |
-| `M2G_REA_ENABLED=0` | Leaves optional REA off unless a verified Linux REA installation is explicitly configured. |
-| `M2G_OPENCODE_MODEL=opencode/deepseek-v4.1-flash-free` | Default OpenCode model; change to a model available to the selected provider. |
-| `M2G_OPENCODE_PASSTHROUGH_ENV=OPENCODE_API_KEY` | Explicitly passes only this configured provider key to the OpenCode child process. |
-| `M2G_OPENCODE_TIMEOUT_SECONDS=900` | Bounds one OpenCode generation run. |
-| `M2G_TRUST_PROXY_HEADERS=1` | Uses Render's forwarded client-IP header for rate limiting. |
-
-Set `OPENCODE_API_KEY` as a **secret environment variable** in Render using an OpenCode Console/provider credential. OpenCode
-generation will fail explicitly until its selected provider is authenticated; analysis remains available. If using another
-provider, set `M2G_OPENCODE_MODEL` to its `provider/model` ID, add its API key in Render, and update
-`M2G_OPENCODE_PASSTHROUGH_ENV` to that key's environment-variable name. The adapter accepts only names ending in `_API_KEY`.
-Never add provider credentials to frontend JavaScript, `opencode.json`, or generated packages.
-
-Optional `HF_TOKEN` and `GITHUB_TOKEN` Render secrets can be added for gated/private Hugging Face metadata and higher GitHub
-API limits. They are not required for public repositories. `M2G_CORS_ORIGINS` is only needed if the frontend is later hosted
-on a separate origin; enter exact `https://` origins, comma-separated. The selected deployment serves frontend and API
-together, so it does not require cross-origin API access.
-
-REA is not installed in this image and is disabled by default. The integration remains in the Python application; to enable it,
-provide an audited REA distribution/launcher for Linux, set `M2G_REA_COMMAND` to its executable and set `M2G_REA_ENABLED=1`.
-No npm REA package or executable path is assumed by this deployment.
-
-### Build and local production smoke test
-
-Install Docker Desktop and start its Linux container engine. Then run from the repository root in PowerShell:
+To reproduce locally without a provider key:
 
 ```powershell
-docker build -t model-studio:local .
-$env:OPENCODE_API_KEY = "your-provider-key"
-docker run --rm -p 8765:8765 `
-  -e PORT=8765 `
-  -e OPENCODE_API_KEY=$env:OPENCODE_API_KEY `
-  -e M2G_OPENCODE_PASSTHROUGH_ENV=OPENCODE_API_KEY `
-  -v model-studio-data:/var/data `
-  model-studio:local
+$env:M2G_DEMO_MODE = "1"
+$env:M2G_OUTPUT_DIR = "$env:TEMP\m2g-output"
+python -m m2g.web_api
 ```
 
-Open <http://127.0.0.1:8765>, or check the health endpoint:
+Open `http://127.0.0.1:8765` and use **Run sample workflow**. Stop the server with Ctrl+C.
 
-```powershell
-Invoke-RestMethod http://127.0.0.1:8765/health
-```
+### Render Free configuration and deployment
 
-The named Docker volume models the persistent output disk. Do not set `M2G_ENV=production` on a directly exposed development
-server without the production config and network controls.
+The Blueprint sets:
 
-### Render steps
+| Variable | Value | Purpose |
+|---|---|---|
+| `M2G_ENV` | `production` | Production request/error handling and bounded submissions. |
+| `M2G_API_HOST` | `0.0.0.0` | Public service bind address. Render supplies `PORT`. |
+| `M2G_OUTPUT_DIR` | `/tmp/m2g-output` | Temporary generated package storage. |
+| `M2G_DEMO_MODE` | `1` | Disables live repository inspection/provider generation; allows only the sample fixture. |
+| `M2G_REA_ENABLED` | `0` | Leaves the optional REA integration disabled. |
+| `M2G_ENABLE_REMOTE_OPERATIONS` | `0` | Disables server-hosted local/Colab operations and local artifact acquisition. |
+| `M2G_TRUST_PROXY_HEADERS` | `1` | Uses Render's forwarded client IP for rate limiting. |
 
-1. Push the repository and these deployment files to the GitHub branch you intend to deploy.
-2. In the Render Dashboard choose **New → Blueprint**, connect
+No secret environment variables are required for this demo. `OPENCODE_API_KEY` is intentionally absent from the Blueprint.
+The Docker image retains the existing OpenCode integration for operator-configured live deployments, but demo mode never
+starts the OpenCode process.
+
+1. Push the repository and deployment files to the GitHub branch you plan to deploy.
+2. In Render, select **New → Blueprint**, connect
    `RichaBharti0603/AI-Driven-Model-Orchestration-System`, and apply `render.yaml`.
-3. Enter `OPENCODE_API_KEY` as a Render secret. Add `HF_TOKEN` or `GITHUB_TOKEN` only if needed.
-4. Keep the service at one instance. At the current published Render rates, the `1c-2g` web plan is $25/month and the
-   10 GB SSD disk is $2.50/month, approximately **$27.50/month** before taxes/bandwidth and separate AI-provider charges.
-   Check [Render pricing](https://render.com/pricing) again before applying because rates can change.
-5. Wait for the image build and deployment to finish. Verify `https://<your-service>.onrender.com/health` returns
-   `{"status":"ok"}`, then submit a public model URL in Model Studio and verify job polling and the Generated Apps listing.
-6. To test a failure path without spending provider credits, temporarily unset the OpenCode credential and verify generation
-   reports an explicit OpenCode authentication error; restore the secret afterward.
+3. Wait for build/deploy, then open the Render-provided HTTPS URL. Verify `/health` returns `{"status":"ok"}`.
+4. Use **Run sample workflow**, wait for analysis to finish, then click **Generate Application**. Verify the generated app
+   is labeled as simulated and appears under **Generated Apps**.
 
-The service has an in-memory job registry: deployments/restarts lose active and recent job-polling state, although completed
-packages on the disk remain. Keep one instance and avoid deploys during long generations. There is no account system or
-user-scoped quota. Production submissions are throttled to 10 per client IP per hour and at most two analysis/generation jobs
-may be active, but these process-local controls are **not** sufficient protection against determined abuse or API-provider
-spend. Before advertising unrestricted public access, add user authentication or a verified anti-abuse gate, provider-side
-spend limits, and storage quotas/retention. Server-side Local and Colab operations are disabled; generated apps are never
-executed by the hosted service.
+Render builds from the repository `Dockerfile` (no separate build command). The container starts with
+`python -m m2g.web_api` through `docker-entrypoint.sh`; Render supplies `PORT`. Health check path: `/health`.
 
-The Render Blueprint uses `autoDeployTrigger: checksPass`; connect GitHub Actions and require the **Deployment checks**
-workflow to pass before Render deploys. The workflow runs Python tests, Python compilation, deployment YAML checks, frontend
-tests and a Docker image build. OpenCode/provider inference charges are separate.
+### Free-plan limitations
+
+Render Free services can sleep and have an ephemeral filesystem. Generated packages, in-memory job history, and activity
+logs may disappear after restart/redeploy; they are not backups or durable user storage. CPU/RAM and execution time are
+limited, so this demo intentionally avoids model downloads and provider-backed generation. Local and Colab operations are
+disabled in the public service. The built-in generated Gradio package is for workflow demonstration only and is not a
+deployable/inference-capable model app.
+
+The application has no accounts or per-user authorization. Production IP throttling and active-job limits are best-effort,
+process-local controls, not a complete anti-abuse system. Demo mode prevents provider spend by refusing other model URLs;
+do not publicly expose live-provider mode without authentication, provider-side spending limits, and durable quota controls.
+Actual Render deployment, Docker image build, and a public URL have not been verified from this workspace.

@@ -10,6 +10,8 @@ from types import SimpleNamespace
 from unittest import mock
 
 from m2g import web_api
+from m2g.config import Settings
+from m2g.demo import DEMO_SLUG, DEMO_URL
 
 
 class ProductionApiTests(unittest.TestCase):
@@ -101,6 +103,98 @@ class ProductionApiTests(unittest.TestCase):
             time.sleep(0.01)
         self.assertEqual(status, 200)
         self.assertEqual(json.loads(body)["result"]["source"], "https://huggingface.co/owner/model")
+
+    def test_demo_mode_analyzes_and_generates_validated_fixture_without_provider_key(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = Settings(output_dir=Path(tmp) / "temporary-output")
+            demo_env = {
+                "M2G_DEMO_MODE": "1",
+                "M2G_ENV": "production",
+                "OPENCODE_API_KEY": "",
+            }
+            with mock.patch.dict(os.environ, demo_env), \
+                    mock.patch.object(web_api, "_get_settings", return_value=settings), \
+                    mock.patch("m2g.pipeline.run_pipeline", side_effect=AssertionError("real pipeline must not run")):
+                status, _, body = self.request("GET", "/")
+                self.assertEqual(status, 200)
+                self.assertIn(b'<meta name="m2g-demo-mode" content="1">', body)
+
+                status, _, body = self.request("POST", "/api/analyze", {"url": DEMO_URL})
+                self.assertEqual(status, 202)
+                analysis_job = json.loads(body)["job_id"]
+                analysis = self._wait_for_job(f"/api/analyze/{analysis_job}")
+                self.assertEqual(analysis["status"], "done")
+                self.assertTrue(analysis["result"]["demo_mode"])
+                self.assertEqual(analysis["result"]["generation_status"], "available")
+                self.assertEqual(analysis["result"]["artifact_status"], "not_generated")
+                self.assertIn("no model inference", analysis["result"]["demo_notice"].lower())
+                self.assertEqual(analysis["result"]["hardware"]["params_source"], "illustrative local demo fixture")
+                self.assertTrue(all(item["source"] == "local demo fixture"
+                                    for item in analysis["result"]["task_evidence"]))
+                steps = {item["key"]: item["status"] for item in analysis["pipeline_status"]["steps"]}
+                self.assertEqual(steps["inspection"], "skipped")
+                self.assertEqual(steps["analysis"], "ok")
+                self.assertEqual(steps["generation"], "pending")
+                self.assertTrue((settings.output_dir / DEMO_SLUG / "analysis.json").is_file())
+
+                status, _, body = self.request("POST", f"/api/apps/{DEMO_SLUG}/generate", {})
+                self.assertEqual(status, 202)
+                generation_job = json.loads(body)["job_id"]
+                generated = self._wait_for_job(f"/api/generate/{generation_job}")
+                self.assertEqual(generated["status"], "done")
+                self.assertEqual(generated["result"]["generation_mode"], "simulated_demo")
+                generated_steps = {item["key"]: item["status"] for item in generated["pipeline_status"]["steps"]}
+                self.assertEqual(generated_steps["generation"], "ok")
+                self.assertEqual(generated_steps["validation"], "ok")
+                self.assertEqual(generated_steps["writing"], "ok")
+                self.assertEqual(
+                    set(generated["files"]),
+                    {"README.md", "analysis.json", "app.py", "loader.py", "requirements.txt"},
+                )
+                self.assertTrue((settings.output_dir / DEMO_SLUG / "app.py").is_file())
+                self.assertTrue((settings.output_dir / DEMO_SLUG / "requirements.txt").is_file())
+                app_code = (settings.output_dir / DEMO_SLUG / "app.py").read_text(encoding="utf-8")
+                self.assertIn("No model is loaded", app_code)
+                self.assertIn("does not perform inference", app_code)
+
+                status, _, body = self.request("POST", f"/api/apps/{DEMO_SLUG}/validate")
+                self.assertEqual(status, 200)
+                self.assertTrue(json.loads(body)["ok"])
+                status, _, body = self.request("GET", "/api/apps")
+                self.assertEqual(status, 200)
+                apps = json.loads(body)
+                self.assertEqual(len(apps), 1)
+                self.assertTrue(apps[0]["demo_mode"])
+
+    def test_demo_mode_rejects_non_fixture_urls_without_starting_a_job(self):
+        with mock.patch.dict(os.environ, {"M2G_DEMO_MODE": "1"}):
+            status, _, body = self.request(
+                "POST", "/api/analyze", {"url": "https://huggingface.co/owner/other-model"}
+            )
+        self.assertEqual(status, 422)
+        self.assertIn("built-in sample", json.loads(body)["error"])
+
+    def test_demo_server_starts_without_opencode_credentials(self):
+        with mock.patch.dict(os.environ, {"M2G_DEMO_MODE": "1", "OPENCODE_API_KEY": ""}):
+            server = web_api.WebApiServer("127.0.0.1", 0)
+            server.start()
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{server.port}/health", timeout=5) as response:
+                    self.assertEqual(response.status, 200)
+                    self.assertEqual(json.loads(response.read()), {"status": "ok"})
+            finally:
+                server.stop()
+
+    def _wait_for_job(self, path):
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            status, _, body = self.request("GET", path)
+            payload = json.loads(body)
+            if payload["status"] in {"done", "failed"}:
+                self.assertEqual(status, 200)
+                return payload
+            time.sleep(0.01)
+        self.fail(f"Timed out waiting for API job {path}")
 
     def test_generated_app_listing_uses_configured_output_directory(self):
         with tempfile.TemporaryDirectory() as tmp:

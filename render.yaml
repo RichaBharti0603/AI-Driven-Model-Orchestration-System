@@ -2,33 +2,23 @@ services:
   - type: web
     name: model-studio
     runtime: docker
-    plan: 1c-2g
-    region: oregon
+    plan: free
+    region: singapore
     autoDeployTrigger: checksPass
     healthCheckPath: /health
     maxShutdownDelaySeconds: 120
-    disk:
-      name: model-studio-output
-      mountPath: /var/data
-      sizeGB: 10
     envVars:
       - key: M2G_ENV
         value: production
       - key: M2G_API_HOST
         value: 0.0.0.0
       - key: M2G_OUTPUT_DIR
-        value: /var/data/output
+        value: /tmp/m2g-output
       - key: M2G_REA_ENABLED
         value: "0"
       - key: M2G_ENABLE_REMOTE_OPERATIONS
         value: "0"
+      - key: M2G_DEMO_MODE
+        value: "1"
       - key: M2G_TRUST_PROXY_HEADERS
         value: "1"
-      - key: M2G_OPENCODE_MODEL
-        value: opencode/deepseek-v4.1-flash-free
-      - key: M2G_OPENCODE_PASSTHROUGH_ENV
-        value: OPENCODE_API_KEY
-      - key: M2G_OPENCODE_TIMEOUT_SECONDS
-        value: "900"
-      - key: OPENCODE_API_KEY
-        sync: false

@@ -6,7 +6,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PATH="/opt/venv/bin:${PATH}" \
     M2G_ENV=production \
     M2G_API_HOST=0.0.0.0 \
-    M2G_OUTPUT_DIR=/var/data/output \
+    M2G_OUTPUT_DIR=/tmp/m2g-output \
     M2G_REA_ENABLED=0 \
     M2G_ENABLE_REMOTE_OPERATIONS=0
 
@@ -29,8 +29,8 @@ COPY --chown=m2g:m2g frontend/ ./frontend/
 COPY --chown=m2g:m2g opencode.production.json ./opencode.json
 COPY docker-entrypoint.sh /usr/local/bin/m2g-entrypoint
 RUN chmod 0755 /usr/local/bin/m2g-entrypoint \
-    && mkdir -p /var/data/output \
-    && chown -R m2g:m2g /app /opt/venv /var/data
+    && mkdir -p /tmp/m2g-output \
+    && chown -R m2g:m2g /app /opt/venv /tmp/m2g-output
 
 ENTRYPOINT ["/usr/local/bin/m2g-entrypoint"]
 CMD ["python", "-m", "m2g.web_api"]

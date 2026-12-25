@@ -2049,3 +2049,43 @@ button { color: inherit; }
     transition-duration: .01ms !important;
   }
 }
+/* Demo deployments keep the simulated nature of the sample workflow visible. */
+.demo-mode-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  margin: 1rem 1.5rem 0;
+  padding: 0.9rem 1rem;
+  border: 1px solid #e8d8a8;
+  border-radius: 14px;
+  background: #fff8e8;
+  color: #5d4b1f;
+  box-shadow: 0 4px 14px rgb(66 50 10 / 6%);
+}
+
+.demo-mode-banner > div {
+  display: grid;
+  gap: 0.2rem;
+}
+
+.demo-mode-banner strong {
+  font-size: 0.85rem;
+}
+
+.demo-mode-banner span {
+  font-size: 0.78rem;
+  line-height: 1.45;
+}
+
+.demo-mode-banner[hidden] {
+  display: none;
+}
+
+@media (max-width: 640px) {
+  .demo-mode-banner {
+    align-items: flex-start;
+    flex-direction: column;
+    margin-inline: 0.75rem;
+  }
+}

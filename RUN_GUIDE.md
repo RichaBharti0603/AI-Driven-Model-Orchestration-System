@@ -7,9 +7,9 @@ Every command below was checked against the real project files (`requirements*.t
 
 | Status | What |
 |---|---|
-| **Verified on this Windows machine (2026-12-22)** | Python 3.12.6; platform `.venv`; OpenCode CLI 1.19.6; current frontend/API on `127.0.0.1:8765`; generated DistilBERT app ran locally and returned POSITIVE for a positive test sentence. |
-| **Test result** | Latest full pytest run after the deterministic fake-REA paging fix and production API changes: 1,459 passed, 1 skipped; focused OpenCode and deployment-configuration tests pass. |
-| **Not verified** | Real Colab run; optional REA integration (REA CLI is not installed for this Windows user). |
+| **Verified in this workspace** | Python 3.12.6; full demo API smoke test without a provider key; health, demo-mode page flag, analysis/generation polling, validation, generated-app listing, and unsupported URL rejection. |
+| **Test result** | Full Python suite: 1,462 passed, 1 skipped. Frontend Node tests: 3 passed. Python compilation and `pip check` passed. |
+| **Not verified** | Docker build (Docker Desktop Linux engine unavailable); public Render deployment; browser visual/responsive and console tests (Playwright Chromium executable unavailable); real Colab run; optional REA integration. |
 
 If a step behaves differently from this guide, the guide is wrong, not you. Copy the exact message and report it.
 
@@ -68,8 +68,8 @@ validation tools. The platform itself needs only Gradio; it does **not** install
 ```powershell
 .\.venv\Scripts\python.exe -m pytest
 ```
-The tests use fake services and download no model weights. On this machine the latest run had 1,445 passes, 1 skip and one
-failure in the adaptive-REA long-chain test. `run_tests.bat` is a legacy `unittest` runner and does not collect the full pytest suite.
+The tests use fake services and download no model weights. The latest complete run passed 1,462 tests with 1 skipped.
+`run_tests.bat` is a legacy `unittest` runner and does not collect the full pytest suite.
 
 ## 5. Start the current frontend and open it
 
@@ -209,12 +209,45 @@ settings in `.env`. Edits to `.env` apply when the platform is restarted.
 
 ---
 
-## Gaps noticed while writing this guide (code not changed)
+## 11. Deploy the free public demo on Render
 
-1. The "Locally" hint the UI prints after generation uses `&&` and `.venv\Scripts\activate`, which does not work in Windows
-   PowerShell 5.1. Use the commands in section 7.
-2. The platform never opens the browser for you; open the URL yourself.
-3. The generated app ignores `.env`; set `$env:HF_TOKEN` in the window that runs it.
-4. The platform has no proxy support.
-5. `D:\Model To Gradio` is not a Git repository, so there is no history or rollback.
-6. `model_to_gradio\` is an unused leftover and can be deleted.
+The repository's `render.yaml` defines one Docker web service on Render Free in Singapore. It serves both frontend and API,
+uses Render's dynamic `PORT`, and has `/health` as its health check. No API key, database, persistent disk, Redis, or REA
+installation is required.
+
+The demo is deliberately limited to the built-in DistilBERT sample. It analyzes deterministic local fixture metadata (not a
+live repository), then creates a simulated Gradio package and statically validates its code. The generated app explicitly
+states that no model was loaded and no inference was performed. Other repository URLs are refused, so public visitors cannot
+trigger OpenCode/provider operations in this deployment.
+
+### Test demo mode locally without credentials
+
+From the repository root:
+
+```powershell
+$env:M2G_DEMO_MODE = "1"
+$env:M2G_OUTPUT_DIR = "$env:TEMP\m2g-output"
+Remove-Item Env:OPENCODE_API_KEY -ErrorAction SilentlyContinue
+.\.venv\Scripts\python.exe -m m2g.web_api
+```
+
+Open **http://127.0.0.1:8765**, select **Run sample workflow**, and then **Generate Application**. Output is temporary and
+is written under `$env:TEMP\m2g-output`. Stop the service with Ctrl+C.
+
+### Create the Render service
+
+1. Push the project to the GitHub branch you want to deploy.
+2. In Render, choose **New → Blueprint**, connect
+   `RichaBharti0603/AI-Driven-Model-Orchestration-System`, and apply the checked-in `render.yaml`.
+3. Confirm the service plan is **Free**, region is **Singapore**, no disk is attached, and `M2G_DEMO_MODE` is `1`.
+4. Wait for deployment. Open the HTTPS service URL and verify `/health` returns `{"status":"ok"}`.
+5. Use **Run sample workflow**, then generate the simulated package and confirm the **Demo Mode** labels remain visible.
+
+Render builds from `Dockerfile` without a separate build command. The start command is
+`python -m m2g.web_api` (invoked by `docker-entrypoint.sh`); Render provides the dynamic `PORT`. The configured health path
+is `/health`.
+
+Render Free's filesystem is ephemeral and the service can sleep/restart. Generated package files, activity events, and
+in-memory job status can be lost. Hosted local/Colab operations are disabled. Do not set a provider key or switch
+`M2G_DEMO_MODE` off on an unauthenticated public service. Actual deployment/public URL is not claimed until you complete
+these steps.

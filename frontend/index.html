@@ -3,6 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="m2g-demo-mode" content="__M2G_DEMO_MODE__">
   <title>Model Studio — AI Model Workspace</title>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -104,6 +105,13 @@
 
       <!-- Page Container -->
       <main class="page-container" id="pageContainer" role="main">
+        <aside class="demo-mode-banner" id="demoModeBanner" role="status" aria-live="polite" hidden>
+          <div>
+            <strong>Demo Mode</strong>
+            <span>One deterministic local fixture is available. Repository facts are illustrative; no model is loaded and no inference is performed.</span>
+          </div>
+          <button class="btn btn-secondary btn-sm" id="demoTryBtn" type="button">Run sample workflow</button>
+        </aside>
 
         <!-- ── DASHBOARD ── -->
         <section class="page" id="page-dashboard" data-page="dashboard">
@@ -273,8 +281,8 @@
                       <a class="model-link" id="analysisModelUrl" href="#" target="_blank" rel="noopener noreferrer"></a>
                     </div>
                     <div class="card-header-actions">
-                      <button class="btn btn-secondary btn-sm" id="goToInsightsBtn">View Insights</button>
-                      <button class="btn btn-primary btn-sm" id="goToGeneratorBtn">Generate App</button>
+                      <button class="btn btn-secondary btn-sm" id="goToInsightsBtn" data-page="insights" type="button">View Insights</button>
+                      <button class="btn btn-primary btn-sm" id="goToGeneratorBtn" data-page="generator" type="button">Generate App</button>
                     </div>
                   </div>
                   <div class="card-body">
@@ -451,8 +459,8 @@
                       </div>
                       <div class="generated-files" id="generatedFilesList"></div>
                       <div class="success-actions">
-                        <button class="btn btn-primary" id="viewGeneratedAppBtn">View in Generated Apps →</button>
-                        <button class="btn btn-secondary" id="goToDeployBtn">Deploy →</button>
+                        <button class="btn btn-primary" id="viewGeneratedAppBtn" data-page="apps" type="button">View in Generated Apps →</button>
+                        <button class="btn btn-secondary" id="goToDeployBtn" data-page="deployment" type="button">Deploy →</button>
                       </div>
                     </div>
                   </div>

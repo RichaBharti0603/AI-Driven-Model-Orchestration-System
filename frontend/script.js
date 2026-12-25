@@ -72,12 +72,12 @@ function navigateTo(page, opts = {}) {
   document.getElementById('sidebar')?.classList.remove('mobile-open');
 }
 
-// ── Wire navigation clicks (static nav items only) ───────────────────────
-document.querySelectorAll('.nav-item[data-page]').forEach(el => {
-  el.addEventListener('click', e => {
-    e.preventDefault();
-    navigateTo(el.dataset.page);
-  });
+// ── Wire static and dynamically rendered page-navigation buttons ─────────
+document.addEventListener('click', event => {
+  const button = event.target instanceof Element ? event.target.closest('button[data-page]') : null;
+  if (!button || button.dataset.analysisSlug) return;
+  event.preventDefault();
+  navigateTo(button.dataset.page);
 });
 
 // Sidebar toggle
@@ -95,6 +95,22 @@ document.getElementById('mobileMenuBtn')?.addEventListener('click', () => {
 // Topbar Analyze button
 document.getElementById('analyzeQuickBtn')?.addEventListener('click', () => navigateTo('analyzer'));
 document.getElementById('dashAnalyzeBtn')?.addEventListener('click', () => navigateTo('analyzer'));
+
+const demoMode = document.querySelector('meta[name="m2g-demo-mode"]')?.content === '1';
+if (demoMode) {
+  document.getElementById('demoModeBanner')?.removeAttribute('hidden');
+  document.getElementById('demoTryBtn')?.addEventListener('click', () => {
+    navigateTo('analyzer');
+    const input = document.getElementById('analyzerUrl');
+    if (input) input.value = 'https://huggingface.co/distilbert/distilbert-base-uncased-finetuned-sst-2-english';
+    startAnalysis();
+  });
+  document.querySelectorAll('.example-chip').forEach(chip => {
+    if (chip.dataset.url !== 'https://huggingface.co/distilbert/distilbert-base-uncased-finetuned-sst-2-english') {
+      chip.hidden = true;
+    }
+  });
+}
 
 // Notification bell
 document.getElementById('notifBell')?.addEventListener('click', () => {
@@ -397,9 +413,6 @@ function initAnalyzerPage() {
       });
     });
 
-    // Go to insights / generator buttons
-    document.getElementById('goToInsightsBtn')?.addEventListener('click', () => navigateTo('insights'));
-    document.getElementById('goToGeneratorBtn')?.addEventListener('click', () => navigateTo('generator'));
   }
 
   // Restore previous analysis if any
@@ -1048,18 +1061,6 @@ function initGenerator() {
     btn.addEventListener('click', () => startGeneration(slug));
   }
 
-  // Wire nav buttons (only once — use _wired flag)
-  const viewBtn = document.getElementById('viewGeneratedAppBtn');
-  if (viewBtn && !viewBtn._wired) {
-    viewBtn._wired = true;
-    viewBtn.addEventListener('click', () => navigateTo('apps'));
-  }
-  const deployBtn = document.getElementById('goToDeployBtn');
-  if (deployBtn && !deployBtn._wired) {
-    deployBtn._wired = true;
-    deployBtn.addEventListener('click', () => navigateTo('deployment'));
-  }
-
   // Restore previous generation if slug matches
   const app = State.getSelectedApp();
   if (app && app.slug === slug && app.has_app) {
@@ -1147,7 +1148,9 @@ function handleGenerationResult(slug, result, pipelineStatus = null, jobComplete
 function showGenerationSuccess(slug, files) {
   setGenerationUi(generationUiElements(), 'success');
 
-  document.getElementById('generationSuccessMsg').textContent = `The backend reported generation complete for output/${slug}/.`;
+  document.getElementById('generationSuccessMsg').textContent = demoMode
+    ? `A simulated demo package was created in output/${slug}/. It does not load model weights or perform inference.`
+    : `The backend reported generation complete for output/${slug}/.`;
   const fileList = document.getElementById('generatedFilesList');
   if (fileList && Array.isArray(files) && files.length > 0) {
     fileList.innerHTML = files.map(f => `
@@ -1270,6 +1273,7 @@ function renderAppsList() {
         <div class="app-list-task">${esc(app.task || '—')}</div>
         <div class="app-list-date">${formatDate(app.created_at)}</div>
       </div>
+      ${app.demo_mode ? '<span class="badge badge--warning">Demo fixture</span>' : ''}
       ${statusBadgeHtml(app.has_app ? 'generated' : 'partial')}
     </button>`).join('')}`;
 
@@ -1320,6 +1324,7 @@ function renderAppDetail(app) {
         <div class="app-detail-id">${esc(app.slug)}</div>
         <div style="margin-top:0.4rem;display:flex;gap:0.4rem;flex-wrap:wrap">
           ${statusBadgeHtml(app.has_app ? 'generated' : 'partial')}
+          ${app.demo_mode ? '<span class="badge badge--warning">Simulated demo package</span>' : ''}
           ${app.readiness?.state ? `<span class="badge badge--neutral">Package ${esc(app.readiness.state)}</span>` : ''}
           ${app.task ? `<span class="badge badge--info">${esc(app.task)}</span>` : ''}
         </div>

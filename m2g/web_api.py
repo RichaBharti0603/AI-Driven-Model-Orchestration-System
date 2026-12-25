@@ -158,6 +158,11 @@ def _is_production() -> bool:
     return (os.environ.get("M2G_ENV") or "").strip().lower() == "production"
 
 
+def _demo_mode_enabled() -> bool:
+    from .demo import enabled
+    return enabled()
+
+
 def _remote_operations_enabled() -> bool:
     raw = os.environ.get("M2G_ENABLE_REMOTE_OPERATIONS")
     if raw is None:
@@ -352,6 +357,19 @@ def _missing_artifacts(result: Any) -> List[str]:
 
 def _run_analysis_job(job: Job, url: str, settings: Any) -> None:
     try:
+        from . import demo
+        if demo.enabled():
+            if parse_source_url(url).canonical_url != demo.DEMO_URL:
+                raise ValueError("Demo mode only supports the built-in sample repository URL.")
+            _update_job(job, status="running", stage="inspect")
+            analysis = demo.analyze_demo(settings)
+            demo.save_demo_analysis(settings, analysis)
+            pipeline_status = demo.workflow_status()
+            _update_job(job, status="done", stage="done", result=analysis,
+                        files=["analysis.json"], pipeline_status=pipeline_status)
+            _log_activity("analysis", f"Analyzed demo fixture: {demo.DEMO_SLUG}", demo.DEMO_NOTICE, "info")
+            return
+
         _update_job(job, status="running", stage="parse")
         from .pipeline import run_pipeline
         from .rea_client import make_runner
@@ -432,6 +450,28 @@ def _reuse_current_package(job: Job, slug: str, out_dir: Path, settings: Any) ->
 def _run_generation_job(job: Job, slug: str, settings: Any, force: bool = False) -> None:
     """Re-run the pipeline generate+write stages using the stored analysis.json. An unchanged, valid package is reused unless ``force``."""
     try:
+        from . import demo
+        if demo.enabled():
+            if slug != demo.DEMO_SLUG:
+                raise ValueError("Demo mode only supports the built-in sample model.")
+            _update_job(job, status="running", stage="generating")
+            files, analysis = demo.generate_demo_package(settings, slug)
+            pipeline_status = demo.workflow_status()
+            for step in pipeline_status["steps"]:
+                if step["key"] in {"generation", "validation", "writing"}:
+                    step["status"] = "ok"
+                    step["detail"] = {
+                        "generation": "A deterministic demo-only Gradio package was created; no provider was called.",
+                        "validation": "The existing static app validator passed; generated code was not executed.",
+                        "writing": "The package was written to temporary output storage.",
+                    }[step["key"]]
+            _update_job(job, status="done", stage="done", files=files,
+                        result={"slug": slug, "files": files, "demo_mode": True,
+                                "generation_mode": "simulated_demo"},
+                        pipeline_status=pipeline_status)
+            _log_activity("generation", f"Generated demo package: {slug}", demo.DEMO_NOTICE, "info")
+            return
+
         out_dir = _output_dir(settings) / slug
         analysis_file = out_dir / "analysis.json"
 
@@ -528,12 +568,16 @@ def _summarize_app(path: Path) -> Optional[Dict[str, Any]]:
             has_app = (path / "app.py").is_file()
             task = None
             status = "partial"
+            demo_mode = False
+            generation_mode = None
             created_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(path.stat().st_mtime))
             if analysis_file.is_file():
                 try:
                     data = json.loads(analysis_file.read_text(encoding="utf-8"))
                     task = data.get("task")
                     status = data.get("status", "partial")
+                    demo_mode = data.get("demo_mode") is True
+                    generation_mode = data.get("generation_mode")
                 except Exception:
                     pass
             readiness = {"state": "unknown", "reason": "No package manifest."}
@@ -545,7 +589,8 @@ def _summarize_app(path: Path) -> Optional[Dict[str, Any]]:
                         readiness = manifest["readiness"]
                 except Exception:
                     readiness = {"state": "invalid", "reason": "Package manifest is unreadable."}
-            return {"slug": slug, "has_app": has_app, "task": task, "status": status, "readiness": readiness, "created_at": created_at}
+            return {"slug": slug, "has_app": has_app, "task": task, "status": status, "readiness": readiness,
+                    "demo_mode": demo_mode, "generation_mode": generation_mode, "created_at": created_at}
     except Exception:
         return None
 
@@ -773,6 +818,10 @@ class ApiHandler(BaseHTTPRequestHandler):
         elif not mime:
             mime = "application/octet-stream"
         content = target.read_bytes()
+        if target.name == "index.html":
+            marker = b'<meta name="m2g-demo-mode" content="__M2G_DEMO_MODE__">'
+            mode = b"1" if _demo_mode_enabled() else b"0"
+            content = content.replace(marker, b'<meta name="m2g-demo-mode" content="' + mode + b'">')
         self.send_response(200)
         self.send_header("Content-Type", mime)
         self.send_header("Content-Length", str(len(content)))
@@ -979,9 +1028,13 @@ class ApiHandler(BaseHTTPRequestHandler):
             if not url:
                 self._json_error(400, "url is required"); return
             try:
-                parse_source_url(url)
+                source = parse_source_url(url)
             except SecurityError as exc:
                 self._json_error(422, str(exc)); return
+            if _demo_mode_enabled():
+                from . import demo
+                if source.canonical_url != demo.DEMO_URL:
+                    self._json_error(422, "Demo mode only supports the built-in sample repository URL."); return
             if _is_production() and not _allow_submission(_client_key(self)):
                 self._json_error(429, "Submission limit reached. Try again later."); return
             job, created = _new_or_active_job("analysis", url)
@@ -1033,6 +1086,10 @@ class ApiHandler(BaseHTTPRequestHandler):
             slug = _safe_slug(m.group(1))
             if not slug:
                 self._json_error(400, "Invalid slug"); return
+            if _demo_mode_enabled():
+                from . import demo
+                if slug != demo.DEMO_SLUG:
+                    self._json_error(422, "Demo mode only supports the built-in sample model."); return
             if _is_production() and not _allow_submission(_client_key(self)):
                 self._json_error(429, "Submission limit reached. Try again later."); return
             job, created = _new_or_active_job("generation", slug)
