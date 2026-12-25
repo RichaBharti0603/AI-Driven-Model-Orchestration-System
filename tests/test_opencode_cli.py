@@ -29,10 +29,12 @@ class FakeRunner:
         self.request_existed = None
         self.request_text = None
         self.cmd = self.cwd = self.env = None
+        self.timeout = None
 
-    def __call__(self, cmd, *, cwd, env):  # no time-limit argument: a runner that receives one fails with a TypeError
+    def __call__(self, cmd, *, cwd, env, timeout):
         self.calls.append(cmd)
         self.cmd, self.cwd, self.env = list(cmd), cwd, env
+        self.timeout = timeout
         path = cmd[-1]
         self.request_existed = os.path.isfile(path)
         if self.request_existed:
@@ -63,8 +65,8 @@ class SlowRunner(FakeRunner):
         super().__init__(**kw)
         self.clock, self.seconds = clock, seconds
 
-    def __call__(self, cmd, *, cwd, env):
-        result = super().__call__(cmd, cwd=cwd, env=env)
+    def __call__(self, cmd, *, cwd, env, timeout):
+        result = super().__call__(cmd, cwd=cwd, env=env, timeout=timeout)
         self.clock.advance(self.seconds)
         return result
 
@@ -94,6 +96,10 @@ class TestDefaults(unittest.TestCase):
                          oc._default_opencode_exe(os.environ))
         self.assertEqual(oc.DEFAULT_MODEL, "opencode/deepseek-v4.1-flash-free")
 
+    def test_model_can_be_selected_from_environment(self):
+        adapter = oc.OpenCodeAdapter(executable="opencode", environ={"M2G_OPENCODE_MODEL": "openai/gpt-4.1-mini"})
+        self.assertEqual(adapter.model, "openai/gpt-4.1-mini")
+
     def test_resolve_executable(self):
         self.assertEqual(oc.resolve_executable({}), oc._default_opencode_exe({}))
         self.assertEqual(
@@ -102,18 +108,12 @@ class TestDefaults(unittest.TestCase):
         )
         self.assertEqual(oc.resolve_executable({"OPENCODE_COMMAND": ' "D:\\x\\opencode.exe" '}), "D:\\x\\opencode.exe")
 
-    def test_no_time_limit_setting_exists_in_the_module(self):
-        self.assertEqual([n for n in dir(oc) if "TIMEOUT" in n.upper()], [])  # no default, minimum or maximum constant
-        self.assertFalse(hasattr(oc, "resolve_timeout"))
-        source = inspect.getsource(oc).lower()
-        self.assertNotIn("timeout", source)  # no setting, argument, handler or error kind for one
-        self.assertNotIn("m2g_opencode_timeout", source)
-
-    def test_no_function_accepts_a_time_limit_argument(self):
-        for fn in (oc.OpenCodeAdapter.__init__, oc.OpenCodeAdapter.run, oc._run_process):
-            self.assertNotIn("timeout", inspect.signature(fn).parameters, fn.__qualname__)
-        with self.assertRaises(TypeError):
-            oc.OpenCodeAdapter(timeout=300)
+    def test_opencode_timeout_defaults_and_is_bounded(self):
+        self.assertEqual(oc.resolve_timeout({}), 900)
+        self.assertEqual(oc.resolve_timeout({"M2G_OPENCODE_TIMEOUT_SECONDS": "300"}), 300)
+        for invalid in ("not-a-number", "29", "1801", "nan", "inf"):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                oc.resolve_timeout({"M2G_OPENCODE_TIMEOUT_SECONDS": invalid})
 
     def test_prompt_message_is_a_plain_ascii_constant(self):
         self.assertTrue(oc.PROMPT_MESSAGE.isascii())
@@ -179,6 +179,11 @@ class TestRun(Base):
         self.adapter(runner2, environ=env, passthrough_env=("OPENCODE_API_KEY",)).run("x")
         self.assertEqual(runner2.env["OPENCODE_API_KEY"], "o" * 12)
         self.assertNotIn("HF_TOKEN", runner2.env)
+        runner3 = FakeRunner()
+        configured = {**env, "M2G_OPENCODE_PASSTHROUGH_ENV": "OPENCODE_API_KEY"}
+        self.adapter(runner3, environ=configured).run("x")
+        self.assertEqual(runner3.env["OPENCODE_API_KEY"], "o" * 12)
+        self.assertNotIn("HF_TOKEN", runner3.env)
 
     def test_nonzero_exit_redacts_secrets(self):
         runner = FakeRunner(stderr=f"auth failed for {FAKE_TOKEN}\n", returncode=1)
@@ -214,53 +219,26 @@ class TestRun(Base):
         self.assertTrue(any("opencode.json" in w for w in res.warnings))
 
 
-class TestNoTimeLimit(Base):
-    """A run is never stopped because time has passed; it ends when the OpenCode process does (or when the caller cancels)."""
+class TestTimeout(Base):
+    def test_timeout_is_passed_to_runner_and_reported(self):
+        runner = FakeRunner(exc=subprocess.TimeoutExpired(["opencode"], 45))
+        res = self.adapter(runner, environ={"M2G_OPENCODE_TIMEOUT_SECONDS": "45"}).run("x")
+        self.assertEqual(res.error, "timeout")
+        self.assertIn("45-second", res.message)
+        self.assertEqual(runner.timeout, 45)
+        self.assertEqual(list(self.scratch().iterdir()), [])
 
-    def run_for(self, seconds, **adapter_kw):
-        clock = FakeClock()
-        runner = SlowRunner(clock, seconds, stdout='{"type":"text","part":{"text":"done"}}\n')
-        with mock.patch.object(oc.time, "monotonic", clock.monotonic):
-            res = self.adapter(runner, **adapter_kw).run("generate")
-        return res, runner
+    def test_invalid_timeout_prevents_process_start(self):
+        runner = FakeRunner()
+        res = self.adapter(runner, environ={"M2G_OPENCODE_TIMEOUT_SECONDS": "0"}).run("x")
+        self.assertEqual(res.error, "misconfigured")
+        self.assertEqual(runner.calls, [])
 
-    def test_a_run_longer_than_300_seconds_is_not_stopped(self):
-        for seconds in (299, 300, 301, 600, 1800, 1801, 7200):  # 300 was the old default, 1800 the old maximum
-            with self.subTest(seconds=seconds):
-                res, runner = self.run_for(seconds)
-                self.assertTrue(res.ok, res.message)
-                self.assertIsNone(res.error)
-                self.assertEqual(res.text, "done")
-                self.assertEqual(res.returncode, 0)
-                self.assertEqual(res.duration_s, seconds)  # the whole duration was waited for, then reported
-                self.assertEqual(len(runner.calls), 1)
-
-    def test_the_old_environment_setting_has_no_effect(self):
-        env = {"PATH": "p", "USERPROFILE": "u", "M2G_OPENCODE_TIMEOUT": "10"}
-        res, _ = self.run_for(900, environ=env)
-        self.assertTrue(res.ok, res.message)
-        self.assertEqual(res.duration_s, 900)
-
-    def test_the_runner_is_called_without_any_time_limit(self):
-        runner = mock.Mock(return_value=subprocess.CompletedProcess([], 0, "", ""))
-        self.adapter(runner).run("x")
-        self.assertEqual(set(runner.call_args.kwargs), {"cwd", "env"})
-
-    def test_a_long_run_that_fails_is_still_reported_as_that_failure(self):
-        clock = FakeClock()
-        runner = SlowRunner(clock, 4000, stderr="boom\n", returncode=3)
-        with mock.patch.object(oc.time, "monotonic", clock.monotonic):
-            res = self.adapter(runner).run("x")
-        self.assertEqual(res.error, "exit_nonzero")  # process exit is still detected; elapsed time is not an error
-        self.assertEqual(res.returncode, 3)
-        self.assertEqual(res.duration_s, 4000)
-
-    def test_a_long_run_that_reports_an_error_event_is_still_a_failure(self):
-        clock = FakeClock()
-        runner = SlowRunner(clock, 4000, stdout='{"type":"error","error":{"data":{"message":"model not found"}}}\n')
-        with mock.patch.object(oc.time, "monotonic", clock.monotonic):
-            res = self.adapter(runner).run("x")
-        self.assertEqual(res.error, "error_event")
+    def test_invalid_provider_passthrough_setting_prevents_process_start(self):
+        runner = FakeRunner()
+        res = self.adapter(runner, environ={"M2G_OPENCODE_PASSTHROUGH_ENV": "HF_TOKEN"}).run("x")
+        self.assertEqual(res.error, "misconfigured")
+        self.assertEqual(runner.calls, [])
 
     def test_cancellation_propagates_and_removes_the_request_file(self):
         for exc in (KeyboardInterrupt(), SystemExit(1)):
@@ -269,7 +247,7 @@ class TestNoTimeLimit(Base):
                 with self.assertRaises(type(exc)):
                     self.adapter(runner).run("x")
                 self.assertTrue(runner.request_existed)
-                self.assertEqual(list(self.scratch().iterdir()), [])  # cleanup still happens
+                self.assertEqual(list(self.scratch().iterdir()), [])
 
 
 class TestRefusals(Base):
@@ -341,7 +319,7 @@ class TestProcessRunner(unittest.TestCase):
             proc = popen.return_value
             proc.communicate.return_value = ("o", "e")
             proc.returncode = 0
-            cp = oc._run_process(["x", "y"], cwd="C:/proj", env={"A": "1"})
+            cp = oc._run_process(["x", "y"], cwd="C:/proj", env={"A": "1"}, timeout=30)
         kw = popen.call_args.kwargs
         self.assertIs(kw["shell"], False)
         self.assertEqual(kw["cwd"], "C:/proj")
@@ -350,11 +328,11 @@ class TestProcessRunner(unittest.TestCase):
         self.assertEqual(kw["stderr"], subprocess.PIPE)
         self.assertEqual(kw["stdin"], subprocess.PIPE)
         self.assertEqual((cp.stdout, cp.stderr, cp.returncode), ("o", "e", 0))
-        proc.communicate.assert_called_once_with(input="")  # waits for the process to exit: no time limit is passed
+        proc.communicate.assert_called_once_with(input="", timeout=30)
 
     def test_wait_is_not_cut_short_after_300_seconds(self):
         clock = FakeClock()
-        with mock.patch.object(oc.subprocess, "Popen") as popen, mock.patch.object(oc, "kill_process_tree") as kill, \
+        with mock.patch.object(oc.subprocess, "Popen") as popen, mock.patch.object(oc, "_terminate_process_tree") as kill, \
                 mock.patch.object(oc.time, "monotonic", clock.monotonic):
             proc = popen.return_value
             proc.returncode = 0
@@ -364,41 +342,46 @@ class TestProcessRunner(unittest.TestCase):
                 return ("finished", "")
 
             proc.communicate.side_effect = exits_after_an_hour
-            cp = oc._run_process(["x"], cwd="C:/proj", env={})
-        kill.assert_not_called()  # a running process is never terminated because time has elapsed
+            cp = oc._run_process(["x"], cwd="C:/proj", env={}, timeout=3600)
+        kill.assert_not_called()
         self.assertEqual((cp.stdout, cp.returncode), ("finished", 0))
         self.assertEqual(clock.now, 1000.0 + 3600)
 
     def test_interrupted_wait_kills_the_process_tree_and_re_raises(self):
         for exc in (KeyboardInterrupt(), SystemExit(2), RuntimeError("boom")):
             with self.subTest(exc=type(exc).__name__):
-                with mock.patch.object(oc.subprocess, "Popen") as popen, mock.patch.object(oc, "kill_process_tree") as kill:
+                with mock.patch.object(oc.subprocess, "Popen") as popen, mock.patch.object(oc, "_terminate_process_tree") as kill:
                     popen.return_value.communicate.side_effect = exc
                     with self.assertRaises(type(exc)):
-                        oc._run_process(["x"], cwd="C:/proj", env={})
+                        oc._run_process(["x"], cwd="C:/proj", env={}, timeout=30)
                     kill.assert_called_once_with(popen.return_value)
 
     def test_failed_cleanup_does_not_hide_the_cancellation(self):
         with mock.patch.object(oc.subprocess, "Popen") as popen, \
-                mock.patch.object(oc, "kill_process_tree", side_effect=OSError("denied")):
+                mock.patch.object(oc, "_terminate_process_tree", side_effect=OSError("denied")):
             popen.return_value.communicate.side_effect = KeyboardInterrupt
             with self.assertRaises(KeyboardInterrupt):
-                oc._run_process(["x"], cwd="C:/proj", env={})
+                oc._run_process(["x"], cwd="C:/proj", env={}, timeout=30)
 
     def test_real_child_stdout_and_stderr_are_separate(self):
         code = "import sys; print('OUT'); print('ERR', file=sys.stderr)"
-        cp = oc._run_process([sys.executable, "-c", code], cwd=os.getcwd(), env=dict(os.environ))
+        cp = oc._run_process([sys.executable, "-c", code], cwd=os.getcwd(), env=dict(os.environ), timeout=30)
         self.assertEqual(cp.returncode, 0)
         self.assertIn("OUT", cp.stdout)
         self.assertNotIn("ERR", cp.stdout)
         self.assertIn("ERR", cp.stderr)
         self.assertNotIn("OUT", cp.stderr)
 
-    def test_real_child_runs_until_it_exits_by_itself(self):
+    def test_real_child_runs_within_the_configured_limit(self):
         code = "import time; time.sleep(1.5); print('finished')"
-        cp = oc._run_process([sys.executable, "-c", code], cwd=os.getcwd(), env=dict(os.environ))
+        cp = oc._run_process([sys.executable, "-c", code], cwd=os.getcwd(), env=dict(os.environ), timeout=5)
         self.assertEqual(cp.returncode, 0)
         self.assertIn("finished", cp.stdout)
+
+    def test_real_child_is_killed_after_the_timeout(self):
+        with self.assertRaises(subprocess.TimeoutExpired):
+            oc._run_process([sys.executable, "-c", "import time; time.sleep(120)"], cwd=os.getcwd(),
+                            env=dict(os.environ), timeout=0.2)
 
     def test_real_child_is_killed_when_the_wait_is_interrupted(self):
         real_popen = subprocess.Popen
@@ -414,7 +397,7 @@ class TestProcessRunner(unittest.TestCase):
         with mock.patch.object(oc.subprocess, "Popen", InterruptedPopen):
             with self.assertRaises(KeyboardInterrupt):
                 oc._run_process([sys.executable, "-c", "import time; time.sleep(120)"], cwd=os.getcwd(),
-                                env=dict(os.environ))
+                                env=dict(os.environ), timeout=30)
         proc = started["proc"]
         try:
             proc.wait(timeout=30)  # test-only guard so a failed kill cannot hang the suite

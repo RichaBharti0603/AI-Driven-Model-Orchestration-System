@@ -8,7 +8,7 @@ Every command below was checked against the real project files (`requirements*.t
 | Status | What |
 |---|---|
 | **Verified on this Windows machine (2026-12-22)** | Python 3.12.6; platform `.venv`; OpenCode CLI 1.19.6; current frontend/API on `127.0.0.1:8765`; generated DistilBERT app ran locally and returned POSITIVE for a positive test sentence. |
-| **Test result** | Latest full pytest run: 1,445 passed, 1 skipped, 1 failed (`test_useful_evidence_can_continue_past_twelve_rounds`); focused OpenCode/REA path tests pass. |
+| **Test result** | Latest full pytest run after the deterministic fake-REA paging fix and production API changes: 1,459 passed, 1 skipped; focused OpenCode and deployment-configuration tests pass. |
 | **Not verified** | Real Colab run; optional REA integration (REA CLI is not installed for this Windows user). |
 
 If a step behaves differently from this guide, the guide is wrong, not you. Copy the exact message and report it.
@@ -58,8 +58,8 @@ python -m pip install -r requirements-dev.txt
 if (-not (Test-Path .env)) { Copy-Item .env.example .env }
 python -c "import gradio; print('gradio', gradio.__version__)"
 ```
-`requirements-dev.txt` includes `requirements.txt` (`gradio>=5.0`) plus `pytest>=8.0` and `nbformat>=5.9`. The platform itself
-needs only Gradio; it does **not** install torch or transformers. **[untested]**
+`requirements-dev.txt` includes `requirements.txt` (`gradio==6.34.0`) plus pinned pytest, nbformat, and PyYAML test/config
+validation tools. The platform itself needs only Gradio; it does **not** install torch or transformers. **[untested]**
 
 `.env` is optional and holds tokens; see section 9.
 
@@ -76,7 +76,7 @@ failure in the adaptive-REA long-chain test. `run_tests.bat` is a legacy `unitte
 ```powershell
 .\run_frontend.bat
 ```
-The window stays busy while the server runs: leave it open. The current frontend listens only on this computer at:
+The window stays busy while the server runs: leave it open. Model Studio listens only on this computer at:
 
 **http://127.0.0.1:8765**
 
@@ -97,8 +97,9 @@ It listens at `http://127.0.0.1:7860`.
 
 ## 6. Analyze a model and generate its app
 
-In the current frontend, choose **Model Analyzer**, paste a Hugging Face or GitHub repository URL, then click **Analyze**.
-The progress display covers inspection, analysis, generation and output writing. Generated files appear under **Generated Apps**.
+In Model Studio, choose **Model Analyzer**, paste a Hugging Face or GitHub repository URL, then click **Analyze**.
+The API reports coarse stages while the job is running and detailed pipeline-step statuses with the completed result; it does not
+stream individual pipeline steps. Generated files appear under **Generated Apps**.
 The sample DistilBERT URL below is a small text-classification model:
 
 Outcomes:

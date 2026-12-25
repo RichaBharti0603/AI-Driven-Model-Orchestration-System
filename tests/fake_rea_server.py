@@ -34,6 +34,7 @@ import os
 import struct
 import sys
 import time
+from itertools import count
 
 MODE = os.environ.get("FAKE_REA_MODE", "ok")
 LOG = os.environ.get("FAKE_REA_LOG")
@@ -108,6 +109,7 @@ if MODE == "no_view_tool":
     TOOLS = [t for t in TOOLS if t["name"] != "inspect_analysis_view"]
 
 PARENT = "ev_" + "ab" * 32
+_LONG_CHAIN_EVIDENCE_IDS = count(1)
 
 
 def send(obj):
@@ -221,7 +223,7 @@ def call(name, args):
         src = args.get("source") or {}
         if MODE == "long_chain":
             rows = {"kind": "summary", "collection": "metadata", "parent_evidence_id": src.get("evidence_id"),
-                    "retained_evidence_id": "ev_" + ("%064x" % time.time_ns()), "rows": []}
+                    "retained_evidence_id": "ev_" + ("%064x" % next(_LONG_CHAIN_EVIDENCE_IDS)), "rows": []}
         elif MODE == "answer":  # the page returns the architecture, which answers the architecture question
             rows = {"kind": "summary", "collection": "metadata", "parent_evidence_id": src.get("evidence_id"),
                     "architecture": "llama", "format": "gguf",

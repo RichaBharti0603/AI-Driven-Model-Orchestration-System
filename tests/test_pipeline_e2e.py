@@ -218,6 +218,23 @@ class TestPipelineEndToEnd(unittest.TestCase):
         res = run_pipeline("https://huggingface.co/" + PRESETS[key]["repo_id"], self.settings(**kw), web_.fetcher())
         return res, web_
 
+    def test_missing_optional_rea_launcher_does_not_block_generation(self):
+        from m2g import rea_client
+
+        web_ = FakeWeb()
+        repo = hf(web_, "sst2")
+        settings = self.settings()
+        missing_launcher = self.out / "missing-rea" / "rea.cmd"
+        with mock.patch.dict(os.environ, {"M2G_REA_COMMAND": str(missing_launcher)}):
+            rea = rea_client.make_runner(settings, project_dir=Path(self.tmp.name))
+            result = run_pipeline("https://huggingface.co/" + repo, settings, web_.fetcher(), rea=rea)
+
+        self.assertEqual(result.rea.status, rea_client.FAILED)
+        self.assertIn("REA launcher was not found", result.rea.reason)
+        self.assertTrue(result.ok, result.error)
+        self.assertEqual(result.steps["validation"]["status"], "ok")
+        self.assertIn("app.py", result.files)
+
     def test_url_to_files_for_every_supported_model(self):
         for key, task in SUPPORTED_EXPECT.items():
             res, _ = self.run_url(key)
